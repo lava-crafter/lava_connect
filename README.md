@@ -1,13 +1,13 @@
 # Lava Connect
 
-Android ↔ Linux 局域网互联。首版 **0.1.0 开发预览**专注安全配对、自动重连、双向文字与 PNG 剪贴板。
+Android ↔ Linux 局域网互联。首版 **0.1.0 开发预览**专注安全配对、自动重连、双向文字与 PNG 剪贴板；正在开发把 Android 平板当作 KDE Plasma 的扩展屏。
 
 Kotlin / Jetpack Compose + Slint，共享 Rust Core、Protocol Buffers、QUIC / TLS 1.3。
 无账户、无云服务、无遥测。许可证：**GPL-3.0-or-later**。
 
 ## Linux
 
-推荐 Arch Linux / KDE Plasma 6 / Wayland。安装 Rust、C/C++ 构建工具、`wl-clipboard`、`libxkbcommon`、Wayland、D-Bus 和字体。
+推荐 Arch Linux / KDE Plasma 6 / Wayland。安装 Rust、C/C++ 构建工具、`wl-clipboard`、`libxkbcommon`、Wayland、D-Bus 和字体；扩展屏还需要 GStreamer（Arch：`gstreamer gst-plugins-base gst-plugins-bad gst-plugins-ugly gst-plugin-pipewire`，可选 `gst-plugin-va` 硬件编码）。
 
 ```sh
 cargo build --locked -p lava-connect
@@ -28,8 +28,10 @@ cargo run --locked -p lava-connect -- --name "Lava Desktop"
 后台模式：`lava-connect --headless`。可安装 `linux/packaging/systemd/lava-connect.service`。
 **先在 GUI 配对，退出 GUI 后再启用 headless 服务**；同一身份不允许被多个进程同时使用。当前尚未拆分 daemon / IPC。
 
+扩展屏（开发中，仅 KDE Plasma 6 Wayland → Android）：两端在设备详情里打开「扩展屏」，然后在平板上点「作为扩展屏连接」。KDE 的「系统设置 → 显示」里会出现 `Lava Connect – 平板名` 输出，可调整位置和缩放；鼠标和窗口可以移过去，平板触摸回传为该屏上的输入。KWin 只把所需接口授予在 desktop 文件中声明过它们的程序：安装包自带；开发构建运行 `scripts/install-dev-desktop.sh` 后重启 lava-connect。`lava-connect --second-screen-test 1920x1200` 可在不连接平板的情况下检查 KWin 权限和编码器（会临时出现一块虚拟屏约 8 秒）。详见[扩展屏](docs/second-screen.md)。
+
 默认数据目录：`${XDG_DATA_HOME:-$HOME/.local/share}/lava-connect`。
-命令选项：`--name`、`--data-dir`、`--port`、`--no-discovery`、`--headless`。mDNS 使用 UDP 5353；QUIC 默认在 IPv4 和 IPv6 上同时监听 UDP 45893，需在防火墙中放行（IPv4 和 IPv6 两套规则）。两端都可在设置 → 连接中修改监听端口（`0` 为每次启动随机），修改后连接服务自动重启；Linux 的设置保存在 `~/.config/lava-connect/ui.json`，headless 也会读取，`--port` 仅对本次运行覆盖。保存的端口被占用时会改用随机端口并提示。
+命令选项：`--name`、`--data-dir`、`--port`、`--no-discovery`、`--headless`、`--second-screen-test WxH`。mDNS 使用 UDP 5353；QUIC 默认在 IPv4 和 IPv6 上同时监听 UDP 45893，需在防火墙中放行（IPv4 和 IPv6 两套规则）。两端都可在设置 → 连接中修改监听端口（`0` 为每次启动随机），修改后连接服务自动重启；Linux 的设置保存在 `~/.config/lava-connect/ui.json`，headless 也会读取，`--port` 仅对本次运行覆盖。保存的端口被占用时会改用随机端口并提示。
 
 ## Android
 
@@ -77,7 +79,7 @@ Kotlin 检查：`cd android && ./gradlew ktlintCheck :app:lintDebug`；格式化
 
 ## 当前边界
 
-- v0.1 不实现文件、通知、媒体、屏幕镜像、Handoff、远程输入、BLE。
+- v0.1 不实现文件、通知、媒体、屏幕镜像、Handoff、BLE。扩展屏仅支持 KDE Plasma 6 Wayland 主机 → Android 外屏，H.264，无音频、无键盘、无手写笔压感，尚未真机验收。
 - 当前传输只使用 IPv4；无公网连接、X11 fallback、剪贴板历史或多设备转发。
 - Linux 身份文件使用私有目录 0700 / 文件 0600；尚未集成系统 keyring。Android 身份由 Keystore 包装的随机密钥加密。
 - 验证码配对必须由用户在两端核对，未经过独立安全审计；不宣称已经达到稳定发行质量。
