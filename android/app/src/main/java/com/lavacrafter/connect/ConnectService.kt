@@ -12,6 +12,8 @@ import android.os.SystemClock
 import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
+import com.lavacrafter.connect.display.ActiveDisplay
+import com.lavacrafter.connect.display.DisplaySessions
 import com.lavacrafter.connect.nativecore.NativeCore
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +38,13 @@ data class DeviceInfo(
     val image: Boolean,
     val syncInGroup: Boolean,
     val groupCompatible: Boolean,
+    /** The peer can host a second screen for this device (known while connected). */
+    val displaySupported: Boolean = false,
+    val displayEnabled: Boolean = false,
+    /** Both sides allow second screen and the peer is connected. */
+    val displayReady: Boolean = false,
+    /** `idle`, `requesting` or `active`. */
+    val displayState: String = "idle",
 )
 
 data class ClipboardGroup(
@@ -181,6 +190,7 @@ class ConnectService : Service() {
                             NativeCore.stop(native)
                         } else {
                             handle = native
+                            DisplaySessions.commands = { command -> NativeCore.command(native, command.toString()) }
                             updateBackgroundRead()
                         }
                     }
@@ -232,6 +242,10 @@ class ConnectService : Service() {
                                     d.optBoolean("image_enabled"),
                                     d.optBoolean("sync_in_group"),
                                     d.optBoolean("group_compatible"),
+                                    d.optBoolean("display_supported"),
+                                    d.optBoolean("display_enabled"),
+                                    d.optBoolean("display_ready"),
+                                    d.optString("display_state", "idle"),
                                 )
                             }
                         }
@@ -283,6 +297,29 @@ class ConnectService : Service() {
             when (event.optString("type")) {
                 "error" -> {
                     fail(event.optString("message"))
+                }
+
+                "display_started" -> {
+                    if (event.optString("role") != "sink") continue
+                    val native = NativeCore.displayOpen(requireHandle(), event.getString("session_id"))
+                    if (native != 0L) {
+                        DisplaySessions.started(
+                            ActiveDisplay(
+                                event.getString("device_id"),
+                                event.getString("session_id"),
+                                event.getInt("width"),
+                                event.getInt("height"),
+                                event.getInt("refresh_hz"),
+                                native,
+                            ),
+                        )
+                    }
+                }
+
+                "display_stopped" -> {
+                    DisplaySessions
+                        .stopped(event.getString("device_id"), event.getString("session_id"), event.optString("reason"))
+                        ?.let { NativeCore.displayClose(it) }
                 }
 
                 "clipboard_received" -> {
@@ -599,6 +636,7 @@ class ConnectService : Service() {
 
     private fun endConnection() {
         stopLogWatcher()
+        DisplaySessions.commands = null
         if (handle != 0L) {
             runCatching { NativeCore.stop(handle) }
             handle = 0L

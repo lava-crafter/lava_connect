@@ -278,6 +278,12 @@ internal fun ConnectApp(vm: ConnectViewModel = viewModel()) {
                                 onGroupMember = { id, enabled -> vm.setGroupMember(state.activeGroupId, id, enabled) },
                                 onCopy = copier::copy,
                                 onAddDevice = vm::addDevice,
+                                onStartDisplay = { device ->
+                                    context.startActivity(
+                                        com.lavacrafter.connect.display.DisplayActivity
+                                            .intent(context, device.id, device.name),
+                                    )
+                                },
                             )
                         }
 
