@@ -2,7 +2,7 @@
 //! KWin virtual output (`zkde_screencast_unstable_v1`) and input injection
 //! (`org_kde_kwin_fake_input`). Both are restricted interfaces: KWin only offers them to
 //! programs whose desktop file lists them in `X-KDE-Wayland-Interfaces`.
-use super::input::{InputTarget, Rect};
+use super::input::{InputTarget, Point, Rect};
 use anyhow::{Context, Result, anyhow, bail};
 use std::{
     collections::HashMap,
@@ -296,6 +296,24 @@ impl VirtualOutput {
         }
     }
 
+    /// The connector name KWin gave the output (e.g. `Virtual-Lava-1234abcd`).
+    pub fn output_name(&self) -> Option<String> {
+        let shared = self.shared.lock().unwrap();
+        shared
+            .outputs
+            .values()
+            .find(|o| self.matches(o))
+            .map(|o| o.name.clone())
+            .filter(|name| !name.is_empty())
+    }
+
+    fn matches(&self, o: &OutputInfo) -> bool {
+        // KWin prefixes the requested name (e.g. "Virtual-<name>").
+        o.name == self.name
+            || o.name.ends_with(&self.name)
+            || o.description.contains(&self.description)
+    }
+
     /// The output's place on the desktop, in global logical coordinates. It changes when the
     /// user rearranges screens in System Settings.
     pub fn area(&self) -> Option<Rect> {
@@ -303,14 +321,7 @@ impl VirtualOutput {
         shared
             .outputs
             .values()
-            .find(|o| {
-                // KWin prefixes the requested name (e.g. "Virtual-<name>").
-                (o.name == self.name
-                    || o.name.ends_with(&self.name)
-                    || o.description.contains(&self.description))
-                    && o.width > 0
-                    && o.height > 0
-            })
+            .find(|o| self.matches(o) && o.width > 0 && o.height > 0)
             .map(|o| Rect {
                 x: o.x as f64,
                 y: o.y as f64,
@@ -355,11 +366,11 @@ impl Injection<'_> {
 }
 
 impl InputTarget for Injection<'_> {
-    fn touch_down(&self, id: u32, x: f64, y: f64) {
-        self.0.fake.touch_down(id, x, y);
+    fn touch_down(&self, id: u32, at: Point) {
+        self.0.fake.touch_down(id, at.global.0, at.global.1);
     }
-    fn touch_motion(&self, id: u32, x: f64, y: f64) {
-        self.0.fake.touch_motion(id, x, y);
+    fn touch_motion(&self, id: u32, at: Point) {
+        self.0.fake.touch_motion(id, at.global.0, at.global.1);
     }
     fn touch_up(&self, id: u32) {
         self.0.fake.touch_up(id);

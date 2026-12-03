@@ -28,7 +28,7 @@ cargo run --locked -p lava-connect -- --name "Lava Desktop"
 后台模式：`lava-connect --headless`。可安装 `linux/packaging/systemd/lava-connect.service`。
 **先在 GUI 配对，退出 GUI 后再启用 headless 服务**；同一身份不允许被多个进程同时使用。当前尚未拆分 daemon / IPC。
 
-扩展屏（开发中，仅 KDE Plasma 6 Wayland → Android）：两端在设备详情里打开「扩展屏」，然后在平板上点「作为扩展屏连接」。KDE 的「系统设置 → 显示」里会出现 `Lava Connect – 平板名` 输出，可调整位置和缩放；鼠标和窗口可以移过去，平板触摸回传为该屏上的输入。KWin 只把所需接口授予在 desktop 文件中声明过它们的程序：安装包自带；开发构建运行 `scripts/install-dev-desktop.sh` 后重启 lava-connect。`lava-connect --second-screen-test 1920x1200` 可在不连接平板的情况下检查 KWin 权限和编码器（会临时出现一块虚拟屏约 8 秒）。详见[扩展屏](docs/second-screen.md)。
+扩展屏（开发中，仅 KDE Plasma 6 Wayland → Android）：两端在设备详情里打开「扩展屏」，然后在平板上点「作为扩展屏连接」。KDE 的「系统设置 → 显示」里会出现 `Lava Connect – 平板名` 输出，可调整位置和缩放；鼠标和窗口可以移过去，平板触摸回传为该屏上的输入。KWin 只把所需接口授予在 desktop 文件中声明过它们的程序：安装包自带；开发构建运行 `scripts/install-dev-desktop.sh` 后重启 lava-connect。若当前用户能写 `/dev/uinput`（`input` 组，或安装 `linux/packaging/udev/60-lava-connect-uinput.rules`），平板触摸会以真正的触摸屏出现，Plasma 能自动切换触摸模式；否则触摸仍可用，但系统不把它当触摸屏。`lava-connect --second-screen-test 1920x1200` 可在不连接平板的情况下检查 KWin 权限和编码器（会临时出现一块虚拟屏约 8 秒）。详见[扩展屏](docs/second-screen.md)。
 
 默认数据目录：`${XDG_DATA_HOME:-$HOME/.local/share}/lava-connect`。
 命令选项：`--name`、`--data-dir`、`--port`、`--no-discovery`、`--headless`、`--second-screen-test WxH`。mDNS 使用 UDP 5353；QUIC 默认在 IPv4 和 IPv6 上同时监听 UDP 45893，需在防火墙中放行（IPv4 和 IPv6 两套规则）。两端都可在设置 → 连接中修改监听端口（`0` 为每次启动随机），修改后连接服务自动重启；Linux 的设置保存在 `~/.config/lava-connect/ui.json`，headless 也会读取，`--port` 仅对本次运行覆盖。保存的端口被占用时会改用随机端口并提示。

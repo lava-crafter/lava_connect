@@ -36,10 +36,38 @@ impl Rect {
     }
 }
 
+/// A touch position: global compositor coordinates (for fake_input) and the same point
+/// normalized to the output (0..1, for a touchscreen device that KWin maps to the output).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub global: (f64, f64),
+    pub unit: (f64, f64),
+}
+
+impl Point {
+    fn new(area: Rect, x: f32, y: f32) -> Self {
+        let global = area.map(x, y);
+        let unit = |v: f64, origin: f64, size: f64| {
+            if size > 0.0 {
+                ((v - origin) / size).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        Point {
+            global,
+            unit: (
+                unit(global.0, area.x, area.width),
+                unit(global.1, area.y, area.height),
+            ),
+        }
+    }
+}
+
 /// The compositor requests needed for injection (`org_kde_kwin_fake_input`).
 pub trait InputTarget {
-    fn touch_down(&self, id: u32, x: f64, y: f64);
-    fn touch_motion(&self, id: u32, x: f64, y: f64);
+    fn touch_down(&self, id: u32, at: Point);
+    fn touch_motion(&self, id: u32, at: Point);
     fn touch_up(&self, id: u32);
     fn touch_cancel(&self);
     fn touch_frame(&self);
@@ -60,17 +88,18 @@ impl Injector {
     pub fn apply(&mut self, target: &impl InputTarget, area: Rect, events: &[InputEvent]) {
         let mut touched = false;
         for event in events {
-            let (x, y) = area.map(event.x, event.y);
+            let point = Point::new(area, event.x, event.y);
+            let (x, y) = point.global;
             match event.kind {
                 InputKind::TouchDown => {
                     if self.touches.insert(event.pointer_id) {
-                        target.touch_down(event.pointer_id, x, y);
+                        target.touch_down(event.pointer_id, point);
                         touched = true;
                     }
                 }
                 InputKind::TouchMove => {
                     if self.touches.contains(&event.pointer_id) {
-                        target.touch_motion(event.pointer_id, x, y);
+                        target.touch_motion(event.pointer_id, point);
                         touched = true;
                     }
                 }
@@ -148,11 +177,17 @@ mod tests {
     #[derive(Default)]
     struct Recorder(RefCell<Vec<String>>);
     impl InputTarget for Recorder {
-        fn touch_down(&self, id: u32, x: f64, y: f64) {
-            self.0.borrow_mut().push(format!("down {id} {x} {y}"));
+        fn touch_down(&self, id: u32, at: Point) {
+            let ((x, y), (u, v)) = (at.global, at.unit);
+            self.0
+                .borrow_mut()
+                .push(format!("down {id} {x} {y} {u} {v}"));
         }
-        fn touch_motion(&self, id: u32, x: f64, y: f64) {
-            self.0.borrow_mut().push(format!("move {id} {x} {y}"));
+        fn touch_motion(&self, id: u32, at: Point) {
+            let ((x, y), (u, v)) = (at.global, at.unit);
+            self.0
+                .borrow_mut()
+                .push(format!("move {id} {x} {y} {u} {v}"));
         }
         fn touch_up(&self, id: u32) {
             self.0.borrow_mut().push(format!("up {id}"));
@@ -231,8 +266,8 @@ mod tests {
         assert_eq!(
             *target.0.borrow(),
             [
-                "down 0 1920 100",
-                "move 0 2420 350",
+                "down 0 1920 100 0 0",
+                "move 0 2420 350 0.5 0.5",
                 "frame",
                 "pointer 1920 100",
                 "button 0x110 true",

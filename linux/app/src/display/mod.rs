@@ -4,6 +4,7 @@
 mod encoder;
 mod input;
 mod kwin;
+mod touchscreen;
 
 use anyhow::{Context, Result, bail};
 use lava_core::{
@@ -68,6 +69,77 @@ fn wait_area(output: &kwin::VirtualOutput) -> Option<input::Rect> {
         thread::sleep(Duration::from_millis(20));
     }
     None
+}
+
+/// Creates a uinput touchscreen bound to the virtual output. Fails (and touch falls back to
+/// fake_input) without write access to /dev/uinput or if KWin cannot bind it.
+fn create_touchscreen(
+    output: &kwin::VirtualOutput,
+    device_name: &str,
+    width: u32,
+    height: u32,
+    density_dpi: u32,
+) -> Result<touchscreen::Touchscreen> {
+    let output_name = output
+        .output_name()
+        .context("KWin did not report the virtual display's name")?;
+    // uinput names are limited to 80 bytes.
+    let name: String = format!("Lava Connect touchscreen ({device_name})")
+        .chars()
+        .take(60)
+        .collect();
+    let touch = touchscreen::Touchscreen::create(&name, width, height, density_dpi)?;
+    touchscreen::bind_to_output(&touch.sysname, &output_name)?;
+    Ok(touch)
+}
+
+/// Touch goes to the uinput touchscreen when there is one; pointer, buttons and scrolling
+/// always go through fake_input.
+struct Target<'a> {
+    touch: Option<&'a touchscreen::Touchscreen>,
+    fake: kwin::Injection<'a>,
+}
+
+impl input::InputTarget for Target<'_> {
+    fn touch_down(&self, id: u32, at: input::Point) {
+        match self.touch {
+            Some(touch) => touch.down(id, at),
+            None => self.fake.touch_down(id, at),
+        }
+    }
+    fn touch_motion(&self, id: u32, at: input::Point) {
+        match self.touch {
+            Some(touch) => touch.motion(id, at),
+            None => self.fake.touch_motion(id, at),
+        }
+    }
+    fn touch_up(&self, id: u32) {
+        match self.touch {
+            Some(touch) => touch.up(id),
+            None => self.fake.touch_up(id),
+        }
+    }
+    fn touch_cancel(&self) {
+        match self.touch {
+            Some(touch) => touch.cancel(),
+            None => self.fake.touch_cancel(),
+        }
+    }
+    fn touch_frame(&self) {
+        match self.touch {
+            Some(touch) => touch.frame(),
+            None => self.fake.touch_frame(),
+        }
+    }
+    fn pointer_absolute(&self, x: f64, y: f64) {
+        self.fake.pointer_absolute(x, y);
+    }
+    fn button(&self, code: u32, pressed: bool) {
+        self.fake.button(code, pressed);
+    }
+    fn axis(&self, axis: u32, value: f64) {
+        self.fake.axis(axis, value);
+    }
 }
 
 enum Control {
@@ -257,6 +329,19 @@ fn serve(
     {
         tracing::warn!("{hint}");
     }
+    let touch = match create_touchscreen(&output, device_name, width, height, params.density_dpi) {
+        Ok(touch) => {
+            tracing::info!(
+                device = touch.sysname,
+                "virtual touchscreen bound to the display"
+            );
+            Some(touch)
+        }
+        Err(error) => {
+            tracing::info!("using fake_input for touch: {error:#}");
+            None
+        }
+    };
     let sink = Arc::new(FrameSink {
         channel: Mutex::new(None),
         want_keyframe: AtomicBool::new(true),
@@ -314,9 +399,12 @@ fn serve(
                 Ok(Feedback::Input(events)) => {
                     // Input before KWin reports where the output is cannot be placed safely.
                     if let Some(area) = output.area() {
-                        let target = output.input();
+                        let target = Target {
+                            touch: touch.as_ref(),
+                            fake: output.input(),
+                        };
                         injector.apply(&target, area, &events);
-                        target.flush();
+                        target.fake.flush();
                     }
                 }
                 Ok(Feedback::KeyframeRequest) => {
@@ -327,10 +415,14 @@ fn serve(
             }
         }
     })();
-    let target = output.input();
+    let target = Target {
+        touch: touch.as_ref(),
+        fake: output.input(),
+    };
     injector.release(&target);
-    target.flush();
+    target.fake.flush();
     *sink.channel.lock().unwrap() = None;
+    drop(touch);
     drop(encoder);
     drop(output);
     result.context("second screen stopped")
@@ -349,6 +441,23 @@ pub fn self_test(width: u32, height: u32, density_dpi: u32, seconds: u64) -> Res
         scale,
     )?;
     let node = output.wait_node(Duration::from_secs(10))?;
+    let touch = match wait_area(&output)
+        .context("KWin did not report where the virtual output is")
+        .and_then(|_| create_touchscreen(&output, "self test", width, height, density_dpi))
+    {
+        Ok(touch) => {
+            println!(
+                "Touchscreen {} bound to {}",
+                touch.sysname,
+                output.output_name().unwrap_or_default()
+            );
+            Some(touch)
+        }
+        Err(error) => {
+            println!("No virtual touchscreen ({error:#}); touch would use fake_input");
+            None
+        }
+    };
     println!(
         "Virtual output created: PipeWire node {node}, {logical_width}×{logical_height} logical at scale {scale}"
     );
@@ -395,6 +504,13 @@ pub fn self_test(width: u32, height: u32, density_dpi: u32, seconds: u64) -> Res
         }
         thread::sleep(Duration::from_millis(100));
     }
+    if touch.is_some() {
+        println!(
+            "Plasma touch mode available: {:?}",
+            touchscreen::tablet_mode_available()
+        );
+    }
+    drop(touch);
     let elapsed = start.elapsed().as_secs_f64();
     let stats = stats.lock().unwrap();
     println!(

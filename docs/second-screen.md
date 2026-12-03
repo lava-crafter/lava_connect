@@ -69,7 +69,12 @@
 - `encoder.rs`：GStreamer，`pipewiresrc path=<node> keepalive-time=250` → 编码器按顺序尝试
   `vah264lpenc`、`vah264enc`、`nvh264enc`、`x264enc`（zerolatency/ultrafast）、`openh264enc`；无 B 帧、CBR、
   关键帧间隔 2 s，`h264parse config-interval=-1` 输出 byte-stream/AU；`GstForceKeyUnit` 响应关键帧请求。
-- `input.rs`：`org_kde_kwin_fake_input`，归一化坐标映射到虚拟输出逻辑矩形并钳制在其内部，**远端无法点击主屏**。键盘不在第一期范围（fake_input v4 已有 `keyboard_key`，以后接平板实体键盘时再加）。
+- `touchscreen.rs`：有 `/dev/uinput` 写权限时，创建一个 uinput 多点触摸屏（`INPUT_PROP_DIRECT`、Type B slot、坐标单位 = 流像素、分辨率按平板 dpi），
+  再通过 KWin D-Bus（`/org/kde/KWin/InputDevice/eventN` 的 `outputName`）绑定到虚拟输出并读回确认。KWin 默认不给虚拟设备分配屏幕（KDE bug 450874），
+  不绑定会落到别的屏幕，所以**绑定失败就销毁设备**，触摸退回 fake_input。这样 libinput / KWin 把它当真触摸屏：出现在「系统设置 → 触摸屏」，
+  `tabletModeAvailable` 变为 true，Plasma 能自动进入触摸模式（KWin 的全局行为，主屏也会变）。读回必须关掉 zbus 的属性缓存，KWin 改属性时不一定发 PropertiesChanged。
+  权限可用 `linux/packaging/udev/60-lava-connect-uinput.rules`（`uaccess`，默认不安装）。实现参考了 inputtino（MIT）和 Weylus 的思路，未复制代码。
+- `input.rs`：指针、按键、滚轮始终走 `org_kde_kwin_fake_input`；没有 uinput 时触摸也走它。归一化坐标映射到虚拟输出逻辑矩形并钳制在其内部，**远端无法点击主屏**。键盘不在第一期范围（fake_input v4 已有 `keyboard_key`，以后接平板实体键盘时再加）。
 - 受限接口需要 desktop 文件声明 `X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input`；
   KWin 用 `Exec` 第一个参数的规范路径匹配可执行文件，所以 `Exec` 必须是绝对路径（`/usr/bin/lava-connect`）。
   开发时用 `scripts/install-dev-desktop.sh` 生成指向 `target/` 的 desktop 文件。部分会话（例如设置了
@@ -93,7 +98,7 @@
 ## 路线图（不在第一期）
 
 - 二期：平板扬声器（PipeWire 虚拟 sink → Opus → AudioTrack，作为同一视频流里的新消息）。
-- 三期：xdg-desktop-portal ScreenCast(VIRTUAL) + RemoteDesktop/libei fallback；手写笔压感（uinput 数位板）。
+- 三期：xdg-desktop-portal ScreenCast(VIRTUAL) + RemoteDesktop/libei fallback；手写笔压感（在现有 uinput 路径上加数位板设备，同样绑定输出）。
 - 四期：平板为主机（Shizuku shell 权限下的 VirtualDisplay、输入注入、系统音频采集；电脑键鼠经 libei 捕获）。
 - Wi-Fi 直连链路。
 

@@ -19,6 +19,7 @@
 | base64 / jni | 0.23.1 / 0.22.4 |
 | gstreamer / gstreamer-app / gstreamer-video | 0.25.4 / 0.25.2 / 0.25.4 |
 | wayland-client / wayland-protocols / wayland-protocols-plasma | 0.31.15 / 0.32.13 / 0.3.12 |
+| evdev / zbus | 0.13.2 / 5.19.0 |
 
 来源：[crates.io API](https://crates.io/api/v1/crates) 中各 crate 的非 yanked 稳定版本。Rust 使用 stable channel；本次工具链为 1.99.1。
 

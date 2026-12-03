@@ -1,0 +1,5 @@
+# Optional: lets the logged-in user create the virtual touchscreen for Lava Connect's second
+# screen (otherwise touch falls back to KWin fake input, which Plasma does not treat as a
+# touchscreen). Any program run by that user can then create input devices; install only if
+# you accept that. Copy to /etc/udev/rules.d/ and run: sudo udevadm trigger
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
