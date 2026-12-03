@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![deny(unsafe_op_in_unsafe_fn)]
+mod display;
 mod identity;
 mod runtime;
 mod security;
+pub use display::{
+    CODEC_H264, DISPLAY_HOST, DISPLAY_SINK, DisplayChannel, DisplayRequestParams, DisplayRole,
+    Feedback, InputEvent, InputKind, RecvError, SendError, VideoFrame,
+};
 pub use runtime::{CoreConfig, CoreHandle};
 
 pub const DEFAULT_GROUP_ID: &str = "00000000-0000-0000-0000-000000000000";
@@ -30,6 +35,22 @@ pub struct Device {
     pub image_enabled: bool,
     pub sync_in_group: bool,
     pub group_compatible: bool,
+    /// This device and the peer have complementary second-screen roles (known while connected).
+    #[serde(default)]
+    pub display_supported: bool,
+    /// The local user allows second screen with this peer.
+    #[serde(default)]
+    pub display_enabled: bool,
+    /// Both sides allow it and the peer is connected: a session can start now.
+    #[serde(default)]
+    pub display_ready: bool,
+    /// `idle`, `requesting` or `active`.
+    #[serde(default)]
+    pub display_state: String,
+    /// How the peer is reached while connected (`lan`), empty otherwise. Leaves room for
+    /// other links such as Wi-Fi Direct.
+    #[serde(default)]
+    pub link: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -61,6 +82,28 @@ pub enum CoreEvent {
     },
     Error {
         message: String,
+    },
+    /// Host: a sink asks for a virtual display. Answer with `AcceptDisplay` or `RejectDisplay`.
+    DisplayRequested {
+        device_id: String,
+        session_id: String,
+        #[serde(flatten)]
+        params: DisplayRequestParams,
+    },
+    /// The display stream is set up; take it with `CoreHandle::take_display(session_id)`.
+    DisplayStarted {
+        device_id: String,
+        session_id: String,
+        role: DisplayRole,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        codec: String,
+    },
+    DisplayStopped {
+        device_id: String,
+        session_id: String,
+        reason: String,
     },
 }
 
@@ -119,6 +162,30 @@ pub enum Command {
     SendClipboard {
         mime_type: String,
         data: Vec<u8>,
+    },
+    /// Sink: ask a connected host for a virtual display matching this screen.
+    RequestDisplay {
+        device_id: String,
+        #[serde(flatten)]
+        params: DisplayRequestParams,
+    },
+    /// Host: the virtual display is ready; the stream will have this size and rate.
+    AcceptDisplay {
+        device_id: String,
+        session_id: String,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    },
+    /// Host: refuse or abandon a request (e.g. the virtual display could not be created).
+    RejectDisplay {
+        device_id: String,
+        session_id: String,
+        reason: String,
+    },
+    /// Either side: end the second-screen session with this peer.
+    StopDisplay {
+        device_id: String,
     },
 }
 
