@@ -344,3 +344,18 @@ msgstr "复制地址"
 
 msgid "A link-local IPv6 address needs its interface, e.g. fe80::1%wlan0."
 msgstr "链路本地 IPv6 地址需带接口名，例如 fe80::1%wlan0。"
+
+msgid "Second screen"
+msgstr "扩展屏"
+
+msgid "The device is showing a virtual display"
+msgstr "该设备正在显示虚拟屏"
+
+msgid "Creating the virtual display…"
+msgstr "正在创建虚拟屏…"
+
+msgid "Let the device extend this desktop and control it by touch"
+msgstr "允许该设备扩展此桌面并通过触摸操作"
+
+msgid "Stop second screen"
+msgstr "停止扩展屏"

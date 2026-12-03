@@ -5,7 +5,10 @@ pkgdesc='Secure Android and Linux clipboard synchronization'
 arch=('x86_64' 'aarch64')
 # Apache-2.0: Material Symbols icons embedded in the UI (linux/app/ui/icons).
 license=('GPL-3.0-or-later' 'Apache-2.0')
-depends=('wl-clipboard' 'libxkbcommon' 'wayland' 'dbus' 'fontconfig')
+# GStreamer: second screen (PipeWire capture, x264 encoding, h264parse from -bad).
+depends=('wl-clipboard' 'libxkbcommon' 'wayland' 'dbus' 'fontconfig'
+         'gstreamer' 'gst-plugins-base' 'gst-plugins-bad' 'gst-plugins-ugly' 'gst-plugin-pipewire')
+optdepends=('gst-plugin-va: hardware H.264 encoding on Intel/AMD for second screen')
 makedepends=('rust' 'git')
 # Local source package: run scripts/build-linux.sh, then package manually or
 # replace source with a tagged archive when the first release is published.
