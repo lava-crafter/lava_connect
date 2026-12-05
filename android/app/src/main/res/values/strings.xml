@@ -154,4 +154,10 @@
     <string name="settings_port_apply">Apply</string>
     <string name="settings_port_invalid">Use 0 or 1024–65535</string>
     <string name="error_port_unavailable">Unable to listen on port %1$d (%2$s); using a random port</string>
+    <string name="device_display">Second screen</string>
+    <string name="device_display_description">Show this device\'s screen as an extra display for it</string>
+    <string name="device_display_connect">Use as second screen</string>
+    <string name="device_display_not_ready">Turn on Second screen on both devices</string>
+    <string name="display_waiting">Waiting for %1$s to create the display…</string>
+    <string name="display_stopped">Second screen stopped: %1$s</string>
 </resources>

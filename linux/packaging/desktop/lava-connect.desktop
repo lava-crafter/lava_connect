@@ -1,8 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Lava Connect
-Comment=Secure Android and Linux clipboard synchronization
-Exec=lava-connect
+Comment=Secure Android and Linux clipboard sync and second screen
+Exec=/usr/bin/lava-connect
+# Second screen: KWin grants these restricted interfaces only to programs whose desktop file
+# lists them, matched by the canonical path of the Exec binary (so Exec must be absolute).
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input
 Icon=lava-connect
 Terminal=false
 Categories=Network;Utility;

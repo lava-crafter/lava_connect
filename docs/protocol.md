@@ -7,8 +7,8 @@
 QUIC 端点绑定双栈 `[::]`（`IPV6_V6ONLY=false`），同一端口同时服务 IPv4 与 IPv6；系统禁用 IPv6 时回退为仅 IPv4。mDNS 解析优先使用 IPv4 地址，IPv6 地址作为备选（链路本地地址带上收到记录的接口 scope）。
 手动输入的地址（`1.2.3.4`、`1.2.3.4:5`、`2001:db8::1`、`[2001:db8::1]:5`、链路本地需带接口 `fe80::1%wlan0`；省略端口时为 45893）不预设 id：拨号后由 TLS 证书得出对端身份并自动发起配对。配对后地址写入信任库 `address` 字段，之后按该地址重连时严格校验已固定的指纹。仅一端知道地址时由该端拨号，不受 mDNS「较小 id 拨号」规则限制；双方同时拨号产生重复会话时，两端都保留由较小 id 一方发起的连接。
 
-QUIC 使用 TLS 1.3、ALPN `lava-connect/1`，两端都必须提供证书并证明私钥持有。仅允许一个双向流，无单向流、无 0-RTT。
-帧 = 网络字节序 u32 长度 + protobuf Envelope；长度上限 8 MiB + 4096。长度先验证后分配。
+QUIC 使用 TLS 1.3、ALPN `lava-connect/1`，两端都必须提供证书并证明私钥持有。最多两个并发双向流：第一个是控制流，第二个只用于扩展屏视频流（由主机打开）；无单向流、无 0-RTT。每条流的接收窗口 512 KiB，控制流发送优先级高于视频流。
+控制流帧 = 网络字节序 u32 长度 + protobuf Envelope；长度上限 8 MiB + 4096。长度先验证后分配。
 
 1. 首帧 Hello，协商协议版本与 text/image capabilities。v1 不接受其他版本。
 2. PairRequest 展示会话绑定六位码；PairConfirm 代表该端用户确认。只确认一端不保存身份、不发送剪贴板。
@@ -16,6 +16,7 @@ QUIC 使用 TLS 1.3、ALPN `lava-connect/1`，两端都必须提供证书并证�
 3. 两端确认后持久化信任，互发 Ready（允许的 capabilities）。已信任重连直接交换 Ready。
 4. Clipboard 包含 UUID、origin_device_id、MIME、bytes、毫秒时间戳、SHA-256(MIME + NUL + bytes)。接收时校验授权、来源、大小、类型、哈希，拒绝未授权消息并关闭连接。
 5. Ping 保持应用流活性；QUIC 自带保活和空闲超时。未授权/未完成配对会话 120 秒后断开。
+6. 扩展屏（v1 additive）：能力 `DISPLAY_HOST = 3`（Linux）、`DISPLAY_SINK = 4`（Android），每设备默认关闭。Ready.allowed 只向在 Hello 中公布了对应角色的 peer 发送 3/4，因为 v0.1 peer 遇到未知值会断开。平板发 `DisplayRequest`，主机接受时直接打开视频流，首帧 `DisplayOpen` 携带实际宽高、帧率和编码（QUIC 不保证不同流之间的顺序，所以接受参数不走控制流）；拒绝或结束都用 `DisplayStop`。视频流帧 = u32 长度 + protobuf `DisplayMessage`，上限 4 MiB。未授权或不匹配的视频流：最近结束的会话只重置该流，其他情况关闭连接。完整设计见[扩展屏](second-screen.md)。
 
 剪贴板类型：UTF-8 `text/plain`、`image/png`，最大 8 MiB。
 PNG 必须有完整 IHDR/IEND，尺寸限制为 1600 万像素；核心不解码图像像素，平台层负责实际解码。

@@ -229,6 +229,28 @@ component DeviceDetail inherits ScrollView {
                     toggled(on) => { App.capability(root.device.id, 2, on); }
                 }
             }
+            if root.device.display-supported || root.device.display-enabled: ListRow {
+                icon: Icons.computer;
+                title: @tr("Second screen");
+                description: root.device.display-state == "active"
+                    ? @tr("The device is showing a virtual display")
+                    : root.device.display-state == "requesting"
+                    ? @tr("Creating the virtual display…")
+                    : @tr("Let the device extend this desktop and control it by touch");
+                Switch {
+                    checked: root.device.display-enabled;
+                    y: (parent.height - self.height) / 2;
+                    toggled(on) => { App.capability(root.device.id, 3, on); }
+                }
+            }
+            if root.device.display-state != "idle": HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: @tr("Stop second screen");
+                    kind: ButtonKind.outlined;
+                    clicked => { App.stop-display(root.device.id); }
+                }
+            }
             HDivider { }
             HorizontalLayout {
                 padding-top: Theme.space-md;

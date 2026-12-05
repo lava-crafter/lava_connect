@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LinkOff
+import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Workspaces
 import androidx.compose.material3.Button
@@ -61,6 +62,7 @@ internal fun DeviceDetail(
     onCapability: (Int, Boolean) -> Unit,
     onGroupMember: (Boolean) -> Unit,
     onCopy: (String) -> Unit,
+    onStartDisplay: () -> Unit = {},
 ) {
     var confirmUnpair by rememberSaveable(device.id) { mutableStateOf(false) }
     Column(
@@ -158,6 +160,36 @@ internal fun DeviceDetail(
                     checked = device.image,
                     onCheckedChange = { onCapability(2, it) },
                 )
+                if (device.displaySupported || device.displayEnabled) {
+                    SettingsSwitchItem(
+                        title = stringResource(R.string.device_display),
+                        description = stringResource(R.string.device_display_description),
+                        icon = Icons.Filled.Monitor,
+                        checked = device.displayEnabled,
+                        // 4 = DISPLAY_SINK: this device shows the peer's virtual display.
+                        onCheckedChange = { onCapability(4, it) },
+                    )
+                }
+            }
+            if (device.displaySupported && device.displayEnabled) {
+                Column(Modifier.padding(horizontal = LavaSpacing.large)) {
+                    Button(
+                        onClick = onStartDisplay,
+                        enabled = device.displayReady,
+                        shape = MaterialTheme.shapes.small,
+                    ) {
+                        Icon(Icons.Filled.Monitor, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.size(LavaSpacing.small))
+                        Text(stringResource(R.string.device_display_connect))
+                    }
+                    if (!device.displayReady) {
+                        Text(
+                            stringResource(R.string.device_display_not_ready),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
             OutlinedButton(
                 onClick = { confirmUnpair = true },

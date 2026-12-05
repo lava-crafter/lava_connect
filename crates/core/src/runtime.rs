@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
     ClipboardGroup, Command, CoreEvent, DEFAULT_GROUP_ID, DEFAULT_PORT, Device, Snapshot,
+    display::{
+        self, CODEC_H264, DISPLAY_HOST, DISPLAY_SINK, DisplayChannel, DisplayRequestParams,
+        DisplayRole,
+    },
     identity::{
         Identity, PersistenceFailure, TrustStore, TrustedDevice, fingerprint, validate_group_id,
         validate_group_name,
@@ -31,6 +35,19 @@ const MAX_PEERS: usize = 16;
 const ADDRESS_RETRY: Duration = Duration::from_secs(10);
 /// How often this device's own addresses are re-read for display.
 const ADDRESS_REFRESH: Duration = Duration::from_secs(30);
+/// A display request that is not answered (host) or whose stream does not arrive (sink) within
+/// this time is abandoned. Creating a KWin virtual output can take several seconds.
+const DISPLAY_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often display events that did not fit in the application's queue are retried.
+const EVENT_RETRY: Duration = Duration::from_millis(50);
+/// Display events held for an application that is not reading them.
+const MAX_PENDING_EVENTS: usize = 256;
+/// Display streams a peer may abandon before sending `DisplayOpen` within
+/// `ABANDONED_STREAM_WINDOW` (a request replaced mid-setup); more is misbehaviour.
+const MAX_ABANDONED_STREAMS: usize = 8;
+const ABANDONED_STREAM_WINDOW: Duration = Duration::from_secs(60);
+
+type DisplayRegistry = Arc<Mutex<HashMap<String, DisplayChannel>>>;
 
 #[derive(Clone)]
 pub struct CoreConfig {
@@ -50,6 +67,7 @@ pub struct CoreHandle {
     thread: Option<thread::JoinHandle<()>>,
     port: u16,
     lock: Option<std::fs::File>,
+    displays: DisplayRegistry,
 }
 
 impl CoreHandle {
@@ -82,7 +100,9 @@ impl CoreHandle {
             ..Snapshot::default()
         }));
         let (commands_tx, commands) = async_mpsc::channel(16);
-        let (events_tx, events) = mpsc::sync_channel(8);
+        let (events_tx, events) = mpsc::sync_channel(32);
+        let displays = DisplayRegistry::default();
+        let actor_displays = displays.clone();
         let (shutdown_tx, shutdown) = tokio::sync::oneshot::channel();
         let (ready_tx, ready) = mpsc::sync_channel(1);
         let shared = snapshot.clone();
@@ -95,8 +115,14 @@ impl CoreHandle {
                         .enable_all()
                         .build()?;
                     rt.block_on(async {
-                        let mut actor =
-                            Actor::new(config, identity, trust, shared.clone(), events_tx.clone())?;
+                        let mut actor = Actor::new(
+                            config,
+                            identity,
+                            trust,
+                            shared.clone(),
+                            events_tx.clone(),
+                            actor_displays,
+                        )?;
                         let _ = ready_tx.send(Ok(actor.endpoint.local_addr()?.port()));
                         actor.run(commands, shutdown).await
                     })
@@ -121,7 +147,13 @@ impl CoreHandle {
             thread: Some(worker),
             port,
             lock: Some(lock),
+            displays,
         })
+    }
+    /// Takes the channel of a display session announced by `CoreEvent::DisplayStarted`.
+    /// Each channel can be taken once; dropping it ends the session.
+    pub fn take_display(&self, session_id: &str) -> Option<DisplayChannel> {
+        self.displays.lock().unwrap().remove(session_id)
     }
     pub fn command(&self, command: Command) -> Result<()> {
         self.commands
@@ -190,6 +222,29 @@ struct Session {
     outgoing: bool,
     /// Address the user entered, for connections started with `Command::AddAddress`.
     manual_address: Option<SocketAddr>,
+    /// The second-screen session with this peer, if any.
+    display: Option<DisplayState>,
+}
+struct DisplayState {
+    session_id: String,
+    phase: DisplayPhase,
+    started: Instant,
+    /// The task moving the display stream; aborted when the state is dropped.
+    _task: Option<AbortOnDrop>,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum DisplayPhase {
+    /// Sink: request sent, waiting for the host to open the display stream.
+    Requested,
+    /// Host: waiting for the application to create the virtual display.
+    Pending,
+    Active,
+}
+struct AbortOnDrop(tokio::task::AbortHandle);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 impl Session {
     fn send(&self, body: Body) -> Result<()> {
@@ -227,6 +282,20 @@ enum NetworkEvent {
         address: SocketAddr,
         error: String,
     },
+    /// The peer opened a display stream; `open` is its first message.
+    DisplayStream {
+        id: String,
+        serial: uuid::Uuid,
+        open: proto::DisplayOpen,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+    },
+    /// A display stream task ended on its own (peer finished, error or channel dropped).
+    DisplayEnded {
+        id: String,
+        session_id: String,
+        reason: String,
+    },
 }
 
 struct Actor {
@@ -255,6 +324,16 @@ struct Actor {
     addresses_checked: Instant,
     /// The endpoint is dual-stack and can reach IPv6 peers.
     ipv6: bool,
+    /// This device's second-screen capability (`DISPLAY_HOST` or `DISPLAY_SINK`).
+    display_role: i32,
+    displays: DisplayRegistry,
+    /// Device ID → display session ID announced to the application and not yet stopped.
+    display_owners: HashMap<String, String>,
+    /// Recently ended display sessions: a stream for one of them is a race, not an attack.
+    recent_displays: VecDeque<String>,
+    /// Display lifecycle events the application has not had room for yet, oldest first.
+    /// Unlike `Changed`, losing one would leave a session that nobody runs.
+    pending_events: VecDeque<CoreEvent>,
 }
 
 impl Actor {
@@ -264,15 +343,22 @@ impl Actor {
         trust: TrustStore,
         snapshot: Arc<Mutex<Snapshot>>,
         events: mpsc::SyncSender<CoreEvent>,
+        displays: DisplayRegistry,
     ) -> Result<Self> {
         let id = identity.id();
         let endpoint = security::endpoint(&identity, config.listen_port)?;
+        // Linux hosts a virtual display (KWin); Android shows one.
+        let display_role = if config.platform == "linux" {
+            DISPLAY_HOST
+        } else {
+            DISPLAY_SINK
+        };
         let hello = proto::DeviceInfo {
             id: id.clone(),
             name: config.device_name.clone(),
             platform: platform_number(&config.platform),
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec![1, 2],
+            capabilities: vec![1, 2, display_role],
             protocol_version: proto::PROTOCOL_VERSION,
         };
         let (network_tx, network_rx) = async_mpsc::channel(32);
@@ -302,6 +388,11 @@ impl Actor {
             addresses: local_addresses(local.port(), ipv6),
             addresses_checked: Instant::now(),
             ipv6,
+            display_role,
+            displays,
+            display_owners: HashMap::new(),
+            recent_displays: VecDeque::new(),
+            pending_events: VecDeque::new(),
         };
         if actor.config.discovery {
             let mdns = ServiceDaemon::new()?;
@@ -340,6 +431,8 @@ impl Actor {
         mut shutdown: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let mut retry_events = tokio::time::interval(EVENT_RETRY);
+        retry_events.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let incoming_limit = Arc::new(tokio::sync::Semaphore::new(MAX_PEERS));
         loop {
             tokio::select! {
@@ -358,6 +451,7 @@ impl Actor {
                 },
                 Some(event) = self.network_rx.recv() => { if let Err(error) = self.network_event(event) { let fatal = error.is::<PersistenceFailure>(); self.error(error.to_string()); if fatal { break; } } },
                 _ = tick.tick() => self.tick(),
+                _ = retry_events.tick(), if !self.pending_events.is_empty() => self.flush_events(),
             }
         }
         for session in self.sessions.values() {
@@ -395,6 +489,11 @@ impl Actor {
                     image_enabled: trusted.allowed.contains(&2),
                     sync_in_group: self.trust.member(id),
                     group_compatible: false,
+                    display_supported: false,
+                    display_enabled: trusted.allowed.contains(&self.display_role),
+                    display_ready: false,
+                    display_state: "idle".into(),
+                    link: String::new(),
                 },
             );
         }
@@ -410,6 +509,11 @@ impl Actor {
                 image_enabled: true,
                 sync_in_group: false,
                 group_compatible: false,
+                display_supported: false,
+                display_enabled: false,
+                display_ready: false,
+                display_state: "idle".into(),
+                link: String::new(),
             });
             device.state = if self.dialing.contains(id) {
                 "connecting"
@@ -441,6 +545,19 @@ impl Actor {
                     image_enabled: allowed.contains(&2),
                     sync_in_group: self.trust.member(id),
                     group_compatible: group_compatible(session, &self.trust.active_group_id),
+                    display_supported: session
+                        .info
+                        .capabilities
+                        .contains(&peer_display_role(self.display_role)),
+                    display_enabled: allowed.contains(&self.display_role),
+                    display_ready: self.display_allowed(id, session),
+                    display_state: match session.display.as_ref().map(|d| d.phase) {
+                        None => "idle",
+                        Some(DisplayPhase::Active) => "active",
+                        Some(_) => "requesting",
+                    }
+                    .into(),
+                    link: "lan".into(),
                 },
             );
         }
@@ -607,7 +724,7 @@ impl Actor {
                 session.close();
                 return Err(error);
             }
-            session.send(Body::Ready(ready_for(&self.trust, id)))?;
+            session.send(Body::Ready(ready_for(&self.trust, id, &session.info)))?;
             let session = self.sessions.get_mut(id).unwrap();
             session.pairing = false;
         }
@@ -747,7 +864,10 @@ impl Actor {
                 capability,
                 enabled,
             } => {
-                ensure!([1, 2].contains(&capability), "unsupported capability");
+                ensure!(
+                    [1, 2, self.display_role].contains(&capability),
+                    "unsupported capability"
+                );
                 let trusted = self
                     .trust
                     .devices
@@ -763,7 +883,11 @@ impl Actor {
                     return Err(error);
                 }
                 if let Some(session) = self.sessions.get(&device_id) {
-                    session.send(Body::Ready(ready_for(&self.trust, &device_id)))?;
+                    session.send(Body::Ready(ready_for(
+                        &self.trust,
+                        &device_id,
+                        &session.info,
+                    )))?;
                 }
             }
             Command::SendClipboard { mime_type, data } => {
@@ -821,8 +945,321 @@ impl Actor {
                     "clipboard delivery failed for {failures} peer(s)"
                 );
             }
+            Command::RequestDisplay { device_id, params } => {
+                ensure!(
+                    self.display_role == DISPLAY_SINK,
+                    "this device cannot show a second screen"
+                );
+                params.validate()?;
+                let session = self
+                    .sessions
+                    .get(&device_id)
+                    .context("device is not connected")?;
+                ensure!(
+                    self.display_allowed(&device_id, session),
+                    "second screen is not allowed with this device"
+                );
+                if session.display.is_some() {
+                    self.end_display(&device_id, "replaced by a new request", true);
+                }
+                let session_id = uuid::Uuid::new_v4().to_string();
+                let session = self.sessions.get_mut(&device_id).unwrap();
+                session.send(Body::DisplayRequest(proto::DisplayRequest {
+                    session_id: session_id.clone(),
+                    width: params.width,
+                    height: params.height,
+                    density_dpi: params.density_dpi,
+                    refresh_hz: params.refresh_hz,
+                    codecs: vec![CODEC_H264.into()],
+                    max_width: params.max_width,
+                    max_height: params.max_height,
+                    max_refresh_hz: params.max_refresh_hz,
+                }))?;
+                session.display = Some(DisplayState {
+                    session_id: session_id.clone(),
+                    phase: DisplayPhase::Requested,
+                    started: Instant::now(),
+                    _task: None,
+                });
+                self.display_owners.insert(device_id, session_id);
+            }
+            Command::AcceptDisplay {
+                device_id,
+                session_id,
+                width,
+                height,
+                refresh_hz,
+            } => self.accept_display(device_id, session_id, width, height, refresh_hz)?,
+            Command::RejectDisplay {
+                device_id,
+                session_id,
+                reason,
+            } => {
+                if self.display_session(&device_id) == Some(session_id.as_str()) {
+                    self.end_display(&device_id, &reason, true);
+                }
+            }
+            Command::StopDisplay { device_id } => {
+                self.end_display(&device_id, "stopped", true);
+            }
         }
+        self.reconcile_displays();
         self.refresh();
+        Ok(())
+    }
+    /// Whether a second-screen session with this connected peer is allowed by both sides.
+    fn display_allowed(&self, id: &str, session: &Session) -> bool {
+        let peer = peer_display_role(self.display_role);
+        self.trust
+            .devices
+            .get(id)
+            .is_some_and(|t| t.allowed.contains(&self.display_role))
+            && session.remote_ready
+            && !session.pairing
+            && session.info.capabilities.contains(&peer)
+            && session.remote_allowed.contains(&peer)
+    }
+    fn display_session(&self, id: &str) -> Option<&str> {
+        self.sessions
+            .get(id)
+            .and_then(|s| s.display.as_ref())
+            .map(|d| d.session_id.as_str())
+    }
+    /// Queues a display lifecycle event. It is delivered in order, retried while the
+    /// application's queue is full rather than dropped.
+    fn display_event(&mut self, event: CoreEvent) {
+        if self.pending_events.len() >= MAX_PENDING_EVENTS {
+            // The application has stopped reading; it will not run these sessions anyway.
+            tracing::warn!("display event dropped: application is not reading events");
+            return;
+        }
+        self.pending_events.push_back(event);
+        self.flush_events();
+    }
+    fn flush_events(&mut self) {
+        while let Some(event) = self.pending_events.pop_front() {
+            match self.events.try_send(event) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(event)) => {
+                    self.pending_events.push_front(event);
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.pending_events.clear();
+                    break;
+                }
+            }
+        }
+    }
+    fn accept_display(
+        &mut self,
+        device_id: String,
+        session_id: String,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Result<()> {
+        ensure!(
+            self.display_role == DISPLAY_HOST,
+            "this device cannot host a second screen"
+        );
+        ensure!(
+            (2..=8192).contains(&width)
+                && (2..=8192).contains(&height)
+                && (1..=240).contains(&refresh_hz),
+            "invalid display size"
+        );
+        let session = self
+            .sessions
+            .get(&device_id)
+            .context("device disconnected")?;
+        ensure!(
+            session
+                .display
+                .as_ref()
+                .is_some_and(|d| d.session_id == session_id && d.phase == DisplayPhase::Pending),
+            "the display request is no longer pending"
+        );
+        ensure!(
+            self.display_allowed(&device_id, session),
+            "second screen is not allowed with this device"
+        );
+        let (channel, pump) = display::channel(session_id.clone(), DisplayRole::Host);
+        let connection = session.connection.clone();
+        let task = {
+            let tx = self.network_tx.clone();
+            let id = device_id.clone();
+            let session_id = session_id.clone();
+            tokio::spawn(async move {
+                let result = async {
+                    let (mut send, recv) = connection.open_bi().await?;
+                    let _ = send.set_priority(0);
+                    display::write_display(
+                        &mut send,
+                        proto::display_message::Body::Open(proto::DisplayOpen {
+                            session_id: session_id.clone(),
+                            width,
+                            height,
+                            refresh_hz,
+                            codec: CODEC_H264.into(),
+                        }),
+                    )
+                    .await?;
+                    pump.run(send, recv).await
+                }
+                .await;
+                let reason = match result {
+                    Ok(reason) => reason.to_string(),
+                    Err(error) => format!("{error:#}"),
+                };
+                let _ = tx
+                    .send(NetworkEvent::DisplayEnded {
+                        id,
+                        session_id,
+                        reason,
+                    })
+                    .await;
+            })
+        };
+        let state = self
+            .sessions
+            .get_mut(&device_id)
+            .and_then(|s| s.display.as_mut())
+            .unwrap();
+        state.phase = DisplayPhase::Active;
+        state._task = Some(AbortOnDrop(task.abort_handle()));
+        self.displays
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), channel);
+        self.display_event(CoreEvent::DisplayStarted {
+            device_id,
+            session_id,
+            role: DisplayRole::Host,
+            width,
+            height,
+            refresh_hz,
+            codec: CODEC_H264.into(),
+        });
+        Ok(())
+    }
+    /// Ends the display session with a peer (if any) and tells the application.
+    fn end_display(&mut self, id: &str, reason: &str, notify_peer: bool) {
+        if let Some(session) = self.sessions.get_mut(id)
+            && let Some(state) = session.display.take()
+            && notify_peer
+        {
+            let _ = session.send(Body::DisplayStop(proto::DisplayStop {
+                session_id: state.session_id.clone(),
+                reason: reason.chars().take(200).collect(),
+            }));
+        }
+        self.display_stopped(id, reason);
+    }
+    fn display_stopped(&mut self, id: &str, reason: &str) {
+        if let Some(session_id) = self.display_owners.remove(id) {
+            self.displays.lock().unwrap().remove(&session_id);
+            self.recent_displays.push_back(session_id.clone());
+            while self.recent_displays.len() > 16 {
+                self.recent_displays.pop_front();
+            }
+            self.display_event(CoreEvent::DisplayStopped {
+                device_id: id.to_owned(),
+                session_id,
+                reason: reason.to_owned(),
+            });
+        }
+    }
+    /// Ends display sessions whose permission was revoked or whose connection is gone.
+    fn reconcile_displays(&mut self) {
+        let revoked: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(id, s)| s.display.is_some() && !self.display_allowed(id, s))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in revoked {
+            self.end_display(&id, "second screen is no longer allowed", true);
+        }
+        let gone: Vec<String> = self
+            .display_owners
+            .iter()
+            .filter(|(id, session_id)| self.display_session(id) != Some(session_id.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            self.display_stopped(&id, "disconnected");
+        }
+    }
+    /// Display messages on the control stream.
+    fn display_wire(&mut self, id: &str, body: Body) -> Result<()> {
+        let allowed = self.display_allowed(id, &self.sessions[id]);
+        match body {
+            Body::DisplayRequest(request) => {
+                ensure!(
+                    self.display_role == DISPLAY_HOST,
+                    "unexpected display request"
+                );
+                ensure!(
+                    uuid::Uuid::parse_str(&request.session_id).is_ok() && request.codecs.len() <= 8,
+                    "invalid display request"
+                );
+                let params = DisplayRequestParams {
+                    width: request.width,
+                    height: request.height,
+                    density_dpi: request.density_dpi,
+                    refresh_hz: request.refresh_hz,
+                    max_width: request.max_width,
+                    max_height: request.max_height,
+                    max_refresh_hz: request.max_refresh_hz,
+                };
+                params.validate()?;
+                let refusal = if !allowed {
+                    Some("second screen is not allowed on the host")
+                } else if !request.codecs.iter().any(|c| c == CODEC_H264) {
+                    Some("no common video codec")
+                } else {
+                    None
+                };
+                if let Some(reason) = refusal {
+                    // Permissions can change while a request is in flight: refuse, do not disconnect.
+                    self.sessions[id].send(Body::DisplayStop(proto::DisplayStop {
+                        session_id: request.session_id,
+                        reason: reason.into(),
+                    }))?;
+                    return Ok(());
+                }
+                if self.sessions[id].display.is_some() {
+                    // The sink restarted its screen; the old session is obsolete.
+                    self.end_display(id, "replaced by a new request", false);
+                }
+                self.sessions.get_mut(id).unwrap().display = Some(DisplayState {
+                    session_id: request.session_id.clone(),
+                    phase: DisplayPhase::Pending,
+                    started: Instant::now(),
+                    _task: None,
+                });
+                self.display_owners
+                    .insert(id.to_owned(), request.session_id.clone());
+                self.display_event(CoreEvent::DisplayRequested {
+                    device_id: id.to_owned(),
+                    session_id: request.session_id,
+                    params,
+                });
+            }
+            Body::DisplayStop(stop) => {
+                if self.display_session(id) == Some(stop.session_id.as_str()) {
+                    let reason: String = stop.reason.chars().take(200).collect();
+                    let reason = if reason.is_empty() {
+                        "stopped by the other device".to_owned()
+                    } else {
+                        reason
+                    };
+                    self.end_display(id, &reason, false);
+                }
+            }
+            _ => bail!("not a display message"),
+        }
         Ok(())
     }
     fn add_group(&mut self, group_id: String, name: String) -> Result<()> {
@@ -854,7 +1291,7 @@ impl Actor {
             if self.trust.devices.contains_key(id) {
                 // Close on failure so the peer cannot retain obsolete grants.
                 if session
-                    .send(Body::Ready(ready_for(&self.trust, id)))
+                    .send(Body::Ready(ready_for(&self.trust, id, &session.info)))
                     .is_err()
                 {
                     session.close();
@@ -930,13 +1367,37 @@ impl Actor {
                     if let Some(address) = manual {
                         self.remember_address(&id, address)?;
                     }
-                    session.send(Body::Ready(ready_for(&self.trust, &id)))?;
+                    session.send(Body::Ready(ready_for(&self.trust, &id, &session.info)))?;
                 }
                 self.sessions.insert(id.clone(), *session);
                 self.retry_after.remove(&id);
                 if self.pending_pair.remove(&id) || (manual.is_some() && !trusted) {
                     self.begin_pair(&id)?;
                 }
+            }
+            NetworkEvent::Wire {
+                id,
+                serial,
+                message,
+            } if matches!(
+                message.body,
+                Some(Body::DisplayRequest(_) | Body::DisplayStop(_))
+            ) =>
+            {
+                let Some(session) = self.sessions.get(&id).filter(|s| s.serial == serial) else {
+                    return Ok(());
+                };
+                if session.pairing || !self.trust.devices.contains_key(&id) {
+                    session.close();
+                    bail!("display message from an unpaired device");
+                }
+                let result = self.display_wire(&id, message.body.unwrap());
+                if result.is_err()
+                    && let Some(session) = self.sessions.get(&id)
+                {
+                    session.close();
+                }
+                result?;
             }
             NetworkEvent::Wire {
                 id,
@@ -967,8 +1428,8 @@ impl Actor {
                         }
                         Body::Ready(ready) => {
                             ensure!(
-                                ready.allowed.len() <= 2
-                                    && ready.allowed.iter().all(|c| [1, 2].contains(c)),
+                                ready.allowed.len() <= 4
+                                    && ready.allowed.iter().all(|c| (1..=4).contains(c)),
                                 "invalid permissions"
                             );
                             ensure!(
@@ -1052,6 +1513,9 @@ impl Actor {
                         }
                         Body::Hello(_) => bail!("duplicate hello"),
                         Body::Ping(_) => {}
+                        Body::DisplayRequest(_) | Body::DisplayStop(_) => {
+                            unreachable!("routed to display_wire")
+                        }
                     }
                     Ok(())
                 })();
@@ -1077,8 +1541,115 @@ impl Actor {
                 self.manual_dialing.remove(&address);
                 self.error(format!("Unable to connect to {address}: {error}"));
             }
+            NetworkEvent::DisplayStream {
+                id,
+                serial,
+                open,
+                send,
+                recv,
+            } => self.display_stream(id, serial, open, send, recv)?,
+            NetworkEvent::DisplayEnded {
+                id,
+                session_id,
+                reason,
+            } => {
+                if self.display_session(&id) == Some(session_id.as_str()) {
+                    self.end_display(&id, &reason, true);
+                }
+            }
         }
+        self.reconcile_displays();
         self.refresh();
+        Ok(())
+    }
+    /// Sink: the host accepted a request by opening the display stream.
+    fn display_stream(
+        &mut self,
+        id: String,
+        serial: uuid::Uuid,
+        open: proto::DisplayOpen,
+        mut send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+    ) -> Result<()> {
+        let Some(session) = self.sessions.get(&id).filter(|s| s.serial == serial) else {
+            return Ok(());
+        };
+        let proto::DisplayOpen {
+            session_id,
+            width,
+            height,
+            refresh_hz,
+            codec,
+        } = open;
+        let requested = self.display_role == DISPLAY_SINK
+            && session
+                .display
+                .as_ref()
+                .is_some_and(|d| d.session_id == session_id && d.phase == DisplayPhase::Requested);
+        if requested
+            && !(codec == CODEC_H264
+                && (2..=8192).contains(&width)
+                && (2..=8192).contains(&height)
+                && (1..=240).contains(&refresh_hz))
+        {
+            session.close();
+            bail!("invalid display stream parameters");
+        }
+        if !requested {
+            if self.recent_displays.contains(&session_id) || session.display.is_some() {
+                // Raced with a stop or a new request on either side: refuse only this stream.
+                let _ = send.reset(0u32.into());
+                let _ = recv.stop(0u32.into());
+                return Ok(());
+            }
+            session.close();
+            bail!("unexpected display stream");
+        }
+        if !self.display_allowed(&id, session) {
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            return Ok(());
+        }
+        let _ = send.set_priority(0);
+        let (channel, pump) = display::channel(session_id.clone(), DisplayRole::Sink);
+        let task = {
+            let tx = self.network_tx.clone();
+            let id = id.clone();
+            let session_id = session_id.clone();
+            tokio::spawn(async move {
+                let reason = match pump.run(send, recv).await {
+                    Ok(reason) => reason.to_string(),
+                    Err(error) => format!("{error:#}"),
+                };
+                let _ = tx
+                    .send(NetworkEvent::DisplayEnded {
+                        id,
+                        session_id,
+                        reason,
+                    })
+                    .await;
+            })
+        };
+        let state = self
+            .sessions
+            .get_mut(&id)
+            .and_then(|s| s.display.as_mut())
+            .unwrap();
+        state.phase = DisplayPhase::Active;
+        state._task = Some(AbortOnDrop(task.abort_handle()));
+        self.displays
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), channel);
+        self.display_event(CoreEvent::DisplayStarted {
+            device_id: id,
+            session_id,
+            role: DisplayRole::Sink,
+            width,
+            height,
+            refresh_hz,
+            codec: CODEC_H264.into(),
+        });
         Ok(())
     }
     fn tick(&mut self) {
@@ -1170,6 +1741,20 @@ impl Actor {
         for session in self.sessions.values() {
             let _ = session.send(Body::Ping(proto::Ping {}));
         }
+        let stalled: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                s.display.as_ref().is_some_and(|d| {
+                    d.phase != DisplayPhase::Active && d.started.elapsed() > DISPLAY_SETUP_TIMEOUT
+                })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stalled {
+            self.end_display(&id, "second screen setup timed out", true);
+        }
+        self.reconcile_displays();
         let now = Instant::now();
         let reconnect: Vec<_> = self
             .trust
@@ -1205,9 +1790,20 @@ impl Actor {
     }
 }
 
-fn ready_for(trust: &TrustStore, id: &str) -> proto::Ready {
+/// `peer` is the peer's Hello: second-screen grants are only sent to peers that announced the
+/// matching role, because v0.1 peers reject unknown values in `Ready.allowed`.
+fn ready_for(trust: &TrustStore, id: &str, peer: &proto::DeviceInfo) -> proto::Ready {
     proto::Ready {
-        allowed: trust.devices[id].allowed.clone(),
+        allowed: trust.devices[id]
+            .allowed
+            .iter()
+            .copied()
+            .filter(|c| match *c {
+                DISPLAY_HOST => peer.capabilities.contains(&DISPLAY_SINK),
+                DISPLAY_SINK => peer.capabilities.contains(&DISPLAY_HOST),
+                _ => true,
+            })
+            .collect(),
         clipboard_groups_supported: true,
         clipboard_group_ids: if trust.member(id) {
             vec![trust.active_group_id.clone()]
@@ -1330,6 +1926,13 @@ fn local_addresses(port: u16, ipv6: bool) -> Vec<String> {
     addresses.into_iter().map(|a| a.to_string()).collect()
 }
 
+fn peer_display_role(role: i32) -> i32 {
+    if role == DISPLAY_HOST {
+        DISPLAY_SINK
+    } else {
+        DISPLAY_HOST
+    }
+}
 fn platform_number(platform: &str) -> i32 {
     if platform == "android" { 1 } else { 2 }
 }
@@ -1493,8 +2096,51 @@ async fn serve_connection(
         started: Instant::now(),
         outgoing,
         manual_address,
+        display: None,
     })))
     .await?;
+    // Clipboard and pings must not wait behind video on the display stream.
+    let _ = send.set_priority(1);
+    let streams = async {
+        let mut abandoned: VecDeque<Instant> = VecDeque::new();
+        loop {
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            let open =
+                tokio::time::timeout(Duration::from_secs(5), display::read_display(&mut recv))
+                    .await;
+            let open = match open {
+                Ok(Ok(Some(proto::display_message::Body::Open(open)))) => open,
+                // A malformed stream is a protocol violation; see docs/second-screen.md.
+                Ok(Ok(Some(_))) => bail!("display stream must start with DisplayOpen"),
+                Ok(Err(error)) if !display::is_stream_error(&error) => return Err(error),
+                // Finished, reset or stalled before DisplayOpen: the peer abandoned this
+                // stream (e.g. its request was replaced). Drop only the stream; the control
+                // stream and clipboard stay up.
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                    let _ = send.reset(0u32.into());
+                    let _ = recv.stop(0u32.into());
+                    abandoned.retain(|at| at.elapsed() < ABANDONED_STREAM_WINDOW);
+                    abandoned.push_back(Instant::now());
+                    ensure!(
+                        abandoned.len() <= MAX_ABANDONED_STREAMS,
+                        "too many abandoned display streams"
+                    );
+                    tracing::debug!("display stream abandoned before DisplayOpen");
+                    continue;
+                }
+            };
+            tx.send(NetworkEvent::DisplayStream {
+                id: id.clone(),
+                serial,
+                open,
+                send,
+                recv,
+            })
+            .await?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
     let writer = async {
         while let Some(message) = messages.recv().await {
             tokio::time::timeout(Duration::from_secs(20), write_frame(&mut send, &message))
@@ -1517,7 +2163,12 @@ async fn serve_connection(
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
-    tokio::select! { result = writer => { if let Err(error) = result { tracing::debug!(%error, "writer closed"); } }, result = reader => { if let Err(error) = result { tracing::debug!(%error, "reader closed"); } }, _ = connection.closed() => {} }
+    tokio::select! {
+        result = writer => { if let Err(error) = result { tracing::debug!(%error, "writer closed"); } },
+        result = reader => { if let Err(error) = result { tracing::debug!(%error, "reader closed"); } },
+        result = streams => { if let Err(error) = result { tracing::debug!(%error, "display stream rejected"); } },
+        _ = connection.closed() => {}
+    }
     connection.close(0u8.into(), b"session ended");
     let _ = tx.send(NetworkEvent::Closed { id, serial }).await;
     Ok(())
@@ -1563,6 +2214,7 @@ mod tests {
                 TrustStore::default(),
                 Arc::new(Mutex::new(Snapshot::default())),
                 events,
+                DisplayRegistry::default(),
             )
             .unwrap();
             let hash = clipboard_hash("text/plain", b"queued while Android is backgrounded");
@@ -1668,6 +2320,183 @@ mod tests {
                     .any(|event| matches!(event, CoreEvent::ClipboardReceived { .. }))
             );
             assert!(victim.snapshot().devices.iter().all(|d| !d.trusted));
+            endpoint.close(0u8.into(), b"test done");
+        });
+    }
+    #[test]
+    fn display_grants_are_only_sent_to_peers_that_announced_the_role() {
+        let mut trust = TrustStore::default();
+        trust.devices.insert(
+            "peer".into(),
+            TrustedDevice {
+                name: "Peer".into(),
+                platform: "android".into(),
+                allowed: vec![1, 2, DISPLAY_HOST],
+                address: None,
+            },
+        );
+        let peer = |capabilities: Vec<i32>| proto::DeviceInfo {
+            capabilities,
+            ..Default::default()
+        };
+        // A v0.1 peer closes the connection on unknown values in Ready.allowed.
+        assert_eq!(
+            ready_for(&trust, "peer", &peer(vec![1, 2])).allowed,
+            vec![1, 2]
+        );
+        assert_eq!(
+            ready_for(&trust, "peer", &peer(vec![1, 2, DISPLAY_SINK])).allowed,
+            vec![1, 2, DISPLAY_HOST]
+        );
+    }
+    #[test]
+    fn untrusted_peer_cannot_open_a_display_stream() {
+        let dir = crate::test_directory();
+        let victim = CoreHandle::start(CoreConfig {
+            storage_dir: dir.path().join("victim"),
+            device_name: "Victim".into(),
+            platform: "android".into(),
+            listen_port: 0,
+            storage_key: None,
+            discovery: false,
+        })
+        .unwrap();
+        let identity = Identity::load(&dir.path().join("attacker"), None).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let endpoint = security::endpoint(&identity, 0).unwrap();
+            let connection = endpoint
+                .connect(
+                    ([127, 0, 0, 1], victim.listen_port()).into(),
+                    "lava-connect.local",
+                )
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            let info = proto::DeviceInfo {
+                id: identity.id(),
+                name: "Attacker".into(),
+                platform: 2,
+                version: "0.1.0".into(),
+                capabilities: vec![1, 2, DISPLAY_HOST],
+                protocol_version: 1,
+            };
+            write_frame(
+                &mut send,
+                &proto::Envelope {
+                    body: Some(Body::Hello(info)),
+                },
+            )
+            .await
+            .unwrap();
+            read_frame(&mut recv).await.unwrap();
+            let (mut video, _) = connection.open_bi().await.unwrap();
+            display::write_display(
+                &mut video,
+                proto::display_message::Body::Open(proto::DisplayOpen {
+                    session_id: uuid::Uuid::new_v4().to_string(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    codec: CODEC_H264.into(),
+                }),
+            )
+            .await
+            .unwrap();
+            display::write_display(
+                &mut video,
+                proto::display_message::Body::Frame(proto::DisplayFrame {
+                    pts_us: 0,
+                    keyframe: true,
+                    data: vec![0, 0, 0, 1],
+                }),
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                .await
+                .unwrap();
+            assert!(
+                !victim
+                    .drain_events()
+                    .iter()
+                    .any(|event| matches!(event, CoreEvent::DisplayStarted { .. }))
+            );
+            endpoint.close(0u8.into(), b"test done");
+        });
+    }
+    #[test]
+    fn an_abandoned_display_stream_does_not_close_the_connection() {
+        let dir = crate::test_directory();
+        let victim = CoreHandle::start(CoreConfig {
+            storage_dir: dir.path().join("victim"),
+            device_name: "Victim".into(),
+            platform: "android".into(),
+            listen_port: 0,
+            storage_key: None,
+            discovery: false,
+        })
+        .unwrap();
+        let identity = Identity::load(&dir.path().join("peer"), None).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let endpoint = security::endpoint(&identity, 0).unwrap();
+            let connection = endpoint
+                .connect(
+                    ([127, 0, 0, 1], victim.listen_port()).into(),
+                    "lava-connect.local",
+                )
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            let info = proto::DeviceInfo {
+                id: identity.id(),
+                name: "Peer".into(),
+                platform: 2,
+                version: "0.1.0".into(),
+                capabilities: vec![1, 2, DISPLAY_HOST],
+                protocol_version: 1,
+            };
+            write_frame(
+                &mut send,
+                &proto::Envelope {
+                    body: Some(Body::Hello(info)),
+                },
+            )
+            .await
+            .unwrap();
+            read_frame(&mut recv).await.unwrap();
+            let abandon = |half_written: bool| {
+                let connection = connection.clone();
+                async move {
+                    // Fails once the victim has closed the connection.
+                    let Ok((mut video, _)) = connection.open_bi().await else {
+                        return;
+                    };
+                    if half_written {
+                        // The length of a DisplayOpen whose body never comes.
+                        let _ = video.write_u32(40).await;
+                        let _ = video.reset(0u32.into());
+                    } else {
+                        let _ = video.finish();
+                    }
+                }
+            };
+            abandon(true).await;
+            abandon(false).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1500), connection.closed())
+                    .await
+                    .is_err(),
+                "abandoning a display stream must not close the connection"
+            );
+            // A peer that keeps doing it is misbehaving.
+            for _ in 0..MAX_ABANDONED_STREAMS {
+                abandon(true).await;
+            }
+            tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                .await
+                .unwrap();
             endpoint.close(0u8.into(), b"test done");
         });
     }

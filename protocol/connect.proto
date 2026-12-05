@@ -10,6 +10,10 @@ enum Capability {
   CAPABILITY_UNKNOWN = 0;
   CLIPBOARD_TEXT = 1;
   CLIPBOARD_IMAGE = 2;
+  // This device can create a virtual display that a peer shows (second screen host).
+  DISPLAY_HOST = 3;
+  // This device can show a peer's virtual display and send input back.
+  DISPLAY_SINK = 4;
 }
 message DeviceInfo {
   string id = 1; // SHA-256 of the DER identity certificate
@@ -39,7 +43,27 @@ message ClipboardPayload {
   // Empty means the legacy default group. Custom groups require mutual support.
   string group_id = 7;
 }
+// Sink -> host: ask for a virtual display matching this screen.
+message DisplayRequest {
+  string session_id = 1; // UUID chosen by the sink
+  uint32 width = 2;      // physical pixels
+  uint32 height = 3;
+  uint32 density_dpi = 4;
+  uint32 refresh_hz = 5;
+  repeated string codecs = 6; // e.g. "h264"
+  // Decoder limits; the host scales the stream down to fit.
+  uint32 max_width = 7;
+  uint32 max_height = 8;
+  uint32 max_refresh_hz = 9;
+}
+// Either direction: the session ended or was refused.
+message DisplayStop {
+  string session_id = 1;
+  string reason = 2;
+}
 message Envelope {
+  // 9 was DisplayAccept in development builds; the accept now travels in DisplayOpen.
+  reserved 9;
   oneof body {
     DeviceInfo hello = 1;
     PairRequest pair_request = 2;
@@ -48,5 +72,55 @@ message Envelope {
     Ready ready = 5;
     ClipboardPayload clipboard = 6;
     Ping ping = 7;
+    DisplayRequest display_request = 8;
+    DisplayStop display_stop = 10;
+  }
+}
+
+// ---- Display stream (second bidirectional stream, opened by the host) ----
+// First message on the display stream: the host accepted the request with this stream.
+// It travels on the display stream itself because QUIC does not order separate streams.
+message DisplayOpen {
+  string session_id = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 refresh_hz = 4;
+  string codec = 5;
+}
+message DisplayFrame {
+  uint64 pts_us = 1;
+  bool keyframe = 2;
+  bytes data = 3; // one access unit, Annex-B; keyframes carry SPS/PPS
+}
+enum InputKind {
+  INPUT_UNKNOWN = 0;
+  TOUCH_DOWN = 1;
+  TOUCH_MOVE = 2;
+  TOUCH_UP = 3;
+  TOUCH_CANCEL = 4;
+  POINTER_MOVE = 5;
+  POINTER_BUTTON_DOWN = 6;
+  POINTER_BUTTON_UP = 7;
+  SCROLL = 8;
+}
+message InputEvent {
+  InputKind kind = 1;
+  uint32 pointer_id = 2; // touch slot
+  float x = 3;           // 0..1 within the virtual display
+  float y = 4;
+  uint32 button = 5;     // 1 left, 2 right, 3 middle
+  float scroll_x = 6;    // logical scroll steps
+  float scroll_y = 7;
+}
+message DisplayInput {
+  repeated InputEvent events = 1;
+}
+message DisplayKeyframeRequest {}
+message DisplayMessage {
+  oneof body {
+    DisplayOpen open = 1;
+    DisplayFrame frame = 2;
+    DisplayInput input = 3;
+    DisplayKeyframeRequest keyframe_request = 4;
   }
 }

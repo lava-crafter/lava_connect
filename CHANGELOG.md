@@ -13,4 +13,6 @@
 - 通过 IPv4 / IPv6 地址手动添加设备并配对（QUIC 端点改为双栈），地址持久化后无需 mDNS 即可自动重连；两端可在设置中选择监听端口（默认固定 UDP 45893，`0` 为随机），并显示本机地址。
 - 最多 16 个本地同步组、逐设备成员及组隔离；旧信任库迁移和旧协议 peer 默认组兼容（本轮最终验证及多机真机组验收待完成，见 [状态](docs/release-status.md)）。
 
+- 扩展屏第一期（开发中，未真机验收）：Android 平板作为 KDE Plasma 6 Wayland 的扩展屏。协议新增 `DISPLAY_HOST` / `DISPLAY_SINK` 能力（默认关闭）、`DisplayRequest` / `DisplayStop` 和第二条 QUIC 视频流；Linux 使用 KWin 虚拟输出 + GStreamer H.264（NVENC / VA-API / x264 / OpenH264 自动选择），触摸和鼠标经 fake_input 注入且限制在虚拟屏内；Android 使用 MediaCodec 低延迟解码。有 uinput 权限时，触摸经绑定到虚拟屏的 uinput 虚拟触摸屏注入，Plasma 可识别为触摸屏并切换触摸模式（附可选 udev 规则）。平板旋转或窗口大小变化时按新形状重新建立扩展屏，画面按比例显示，不再出现只占一半或拉伸。新增 `--second-screen-test` 和 `scripts/install-dev-desktop.sh`；desktop 文件 `Exec` 改为绝对路径并声明 `X-KDE-Wayland-Interfaces`。
+
 真实设备验收和独立安全审计未完成，不是稳定版发布声明。

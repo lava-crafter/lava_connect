@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![deny(unsafe_op_in_unsafe_fn)]
+mod display;
 mod platform;
 mod settings;
 mod theme;
@@ -189,7 +190,7 @@ fn main() -> Result<()> {
     })?;
     let stopped = Arc::new(AtomicBool::new(false));
     if headless {
-        controller(&mut core, config, rx, None, stopped, status);
+        controller(&mut core, config, rx, tx.clone(), None, stopped, status);
         return Ok(());
     }
     let ui = MainWindow::new()?;
@@ -275,8 +276,10 @@ fn main() -> Result<()> {
         }
     });
     let weak = ui.as_weak();
-    let worker =
-        std::thread::spawn(move || controller(&mut core, config, rx, Some(weak), stopped, status));
+    let intents = tx.clone();
+    let worker = std::thread::spawn(move || {
+        controller(&mut core, config, rx, intents, Some(weak), stopped, status)
+    });
     ui.show()?;
     slint::run_event_loop_until_quit()?;
     remember_size(&ui, &settings);
@@ -340,6 +343,12 @@ fn wire_callbacks(ui: &MainWindow, tx: &mpsc::Sender<Intent>, settings: &Rc<RefC
             device_id: id.to_string(),
             capability,
             enabled,
+        }));
+    });
+    let send = tx.clone();
+    app.on_stop_display(move |id| {
+        let _ = send.send(core(Command::StopDisplay {
+            device_id: id.to_string(),
         }));
     });
     let send = tx.clone();
@@ -499,10 +508,14 @@ fn controller(
     core: &mut CoreHandle,
     mut config: CoreConfig,
     rx: mpsc::Receiver<Intent>,
+    intents: mpsc::Sender<Intent>,
     ui: Option<slint::Weak<MainWindow>>,
     stopped: Arc<AtomicBool>,
     mut status: Status,
 ) {
+    let mut displays = display::DisplayManager::new(Arc::new(move |command| {
+        let _ = intents.send(Intent::Core(command));
+    }));
     let mut paused = false;
     let mut previous: Option<(String, Vec<u8>)> = None;
     while !stopped.load(Ordering::Relaxed) {
@@ -567,6 +580,29 @@ fn controller(
         }
         for event in core.drain_events() {
             match event {
+                CoreEvent::DisplayRequested { .. }
+                | CoreEvent::DisplayStarted { .. }
+                | CoreEvent::DisplayStopped { .. } => {
+                    if let CoreEvent::DisplayStopped { reason, .. } = &event
+                        && !display::normal_stop(reason)
+                    {
+                        status = Status::error(format!(
+                            "{}: {reason}",
+                            t("Second screen stopped", "扩展屏已停止")
+                        ));
+                    }
+                    displays.handle(
+                        &event,
+                        |session_id| core.take_display(session_id),
+                        |device_id| {
+                            core.snapshot()
+                                .devices
+                                .into_iter()
+                                .find(|d| d.id == device_id)
+                                .map(|d| d.name)
+                        },
+                    );
+                }
                 CoreEvent::ClipboardReceived {
                     mime_type,
                     data,
@@ -626,6 +662,7 @@ fn controller(
             let _ = ui.upgrade_in_event_loop(move |ui| update_ui(&ui, snapshot, &message, paused));
         }
     }
+    displays.stop_all();
     core.stop();
     stopped.store(true, Ordering::Relaxed);
     if ui.is_some() {
@@ -758,6 +795,9 @@ fn device_row(d: &lava_core::Device) -> DeviceRow {
         image_enabled: d.image_enabled,
         in_group: d.sync_in_group,
         group_compatible: d.group_compatible,
+        display_supported: d.display_supported,
+        display_enabled: d.display_enabled,
+        display_state: d.display_state.clone().into(),
     }
 }
 
@@ -871,12 +911,29 @@ fn arguments() -> Result<(CoreConfig, bool)> {
             "--port" => {
                 config.listen_port = args.next().context("missing --port value")?.parse()?
             }
+            "--second-screen-test" => {
+                let size = args
+                    .next()
+                    .context("missing --second-screen-test value, e.g. 2560x1600")?;
+                let (width, height) = size
+                    .split_once('x')
+                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                    .context("size must look like 2560x1600")?;
+                let result = display::self_test(width, height, 320, 8);
+                if let Err(error) = &result {
+                    eprintln!("Second screen test failed: {error:#}");
+                }
+                std::process::exit(result.is_err() as i32);
+            }
             "--help" | "-h" => {
                 println!(
                     "lava-connect [--headless] [--name NAME] [--data-dir PATH] [--port PORT] [--no-discovery]"
                 );
                 println!(
                     "  --port PORT  UDP port to listen on (default {DEFAULT_PORT}, or the one saved in Settings; 0 = random)"
+                );
+                println!(
+                    "  --second-screen-test WxH  create a temporary KWin virtual output and encode it for 8 s"
                 );
                 std::process::exit(0);
             }

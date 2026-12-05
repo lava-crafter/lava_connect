@@ -12,6 +12,11 @@ export struct DeviceRow {
     image-enabled: bool,
     in-group: bool,
     group-compatible: bool,
+    // Second screen: the peer can show this computer's virtual display.
+    display-supported: bool,
+    display-enabled: bool,
+    // "idle", "requesting" or "active".
+    display-state: string,
 }
 
 export struct GroupRow { id: string, name: string, members: int }
@@ -60,7 +65,8 @@ export global App {
     callback move-selection(int);
     callback activate-selected();
     callback device-action(string /* pair | confirm | cancel | unpair */, string /* device id */, string /* code */);
-    callback capability(string, int /* 1 = text, 2 = image */, bool);
+    callback capability(string, int /* 1 = text, 2 = image, 3 = second screen host */, bool);
+    callback stop-display(string /* device id */);
     callback group-action(string /* select | create | join | delete */, string /* name */, string /* group id */);
     callback group-member(string /* group id */, string /* device id */, bool);
     callback send-clipboard();

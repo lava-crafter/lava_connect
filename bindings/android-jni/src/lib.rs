@@ -4,23 +4,82 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use jni::{
     Env, EnvUnowned,
     errors::ErrorPolicy,
-    objects::{JClass, JString},
+    objects::{JByteArray, JByteBuffer, JClass, JString},
     sys::{jint, jlong, jstring},
 };
-use lava_core::{Command, CoreConfig, CoreEvent, CoreHandle};
+use lava_core::{
+    Command, CoreConfig, CoreEvent, CoreHandle, DisplayChannel, DisplayRole, InputEvent, InputKind,
+    RecvError,
+};
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicI64, Ordering},
     },
+    time::Duration,
 };
 
 static NEXT: AtomicI64 = AtomicI64::new(1);
 static HANDLES: OnceLock<Mutex<HashMap<i64, CoreHandle>>> = OnceLock::new();
 fn registry() -> &'static Mutex<HashMap<i64, CoreHandle>> {
     HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static DISPLAYS: OnceLock<Mutex<HashMap<i64, Arc<DisplayChannel>>>> = OnceLock::new();
+fn displays() -> &'static Mutex<HashMap<i64, Arc<DisplayChannel>>> {
+    DISPLAYS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+/// Clones a display channel out of the registry so blocking calls do not hold its lock.
+fn display(id: jlong) -> anyhow::Result<Arc<DisplayChannel>> {
+    displays()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("display registry poisoned"))?
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("invalid display handle"))
+}
+
+/// Size of one input record from `DisplayInput.kt`: kind, pointer id, button, padding (one
+/// byte each), then x, y, scroll x, scroll y as little-endian f32.
+const INPUT_RECORD: usize = 20;
+/// Bytes before the frame data in `displayNextFrame`: pts (u64 LE) and flags (bit 0 keyframe).
+const FRAME_HEADER: usize = 9;
+
+fn decode_input(bytes: &[u8]) -> anyhow::Result<Vec<InputEvent>> {
+    anyhow::ensure!(
+        bytes.len().is_multiple_of(INPUT_RECORD) && bytes.len() <= INPUT_RECORD * 256,
+        "invalid input batch"
+    );
+    bytes
+        .as_chunks::<INPUT_RECORD>()
+        .0
+        .iter()
+        .map(|r| {
+            let float = |at: usize| f32::from_le_bytes(r[at..at + 4].try_into().unwrap());
+            let kind = match r[0] {
+                1 => InputKind::TouchDown,
+                2 => InputKind::TouchMove,
+                3 => InputKind::TouchUp,
+                4 => InputKind::TouchCancel,
+                5 => InputKind::PointerMove,
+                6 => InputKind::ButtonDown,
+                7 => InputKind::ButtonUp,
+                8 => InputKind::Scroll,
+                other => anyhow::bail!("unknown input kind {other}"),
+            };
+            Ok(InputEvent {
+                kind,
+                pointer_id: r[1] as u32,
+                button: r[2] as u32,
+                x: float(4),
+                y: float(8),
+                scroll_x: float(12),
+                scroll_y: float(16),
+            })
+        })
+        .collect()
 }
 
 fn string(env: &Env<'_>, value: JString<'_>) -> anyhow::Result<String> {
@@ -74,6 +133,20 @@ enum AndroidEvent {
         mime_type: String,
         data: String,
         content_hash: String,
+    },
+    DisplayStarted {
+        device_id: String,
+        session_id: String,
+        role: DisplayRole,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        codec: String,
+    },
+    DisplayStopped {
+        device_id: String,
+        session_id: String,
+        reason: String,
     },
 }
 
@@ -218,25 +291,213 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_events
             drop(map);
             let events: Vec<_> = events
                 .into_iter()
-                .map(|event| match event {
-                    CoreEvent::Changed => AndroidEvent::Changed,
-                    CoreEvent::Error { message } => AndroidEvent::Error { message },
-                    CoreEvent::ClipboardReceived {
-                        device_id,
-                        group_id,
-                        mime_type,
-                        data,
-                        content_hash,
-                    } => AndroidEvent::ClipboardReceived {
-                        device_id,
-                        group_id,
-                        mime_type,
-                        data: STANDARD.encode(data),
-                        content_hash,
-                    },
+                .filter_map(|event| {
+                    Some(match event {
+                        CoreEvent::Changed => AndroidEvent::Changed,
+                        CoreEvent::Error { message } => AndroidEvent::Error { message },
+                        // Android only shows a second screen; it never hosts one.
+                        CoreEvent::DisplayRequested { .. } => return None,
+                        CoreEvent::DisplayStarted {
+                            device_id,
+                            session_id,
+                            role,
+                            width,
+                            height,
+                            refresh_hz,
+                            codec,
+                        } => AndroidEvent::DisplayStarted {
+                            device_id,
+                            session_id,
+                            role,
+                            width,
+                            height,
+                            refresh_hz,
+                            codec,
+                        },
+                        CoreEvent::DisplayStopped {
+                            device_id,
+                            session_id,
+                            reason,
+                        } => AndroidEvent::DisplayStopped {
+                            device_id,
+                            session_id,
+                            reason,
+                        },
+                        CoreEvent::ClipboardReceived {
+                            device_id,
+                            group_id,
+                            mime_type,
+                            data,
+                            content_hash,
+                        } => AndroidEvent::ClipboardReceived {
+                            device_id,
+                            group_id,
+                            mime_type,
+                            data: STANDARD.encode(data),
+                            content_hash,
+                        },
+                    })
                 })
                 .collect();
             Ok(output(env, serde_json::to_string(&events)?)?)
         })
         .resolve::<IllegalState>()
+}
+
+/// Takes the channel of a started display session; returns 0 if it is gone.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_displayOpen<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _: JClass<'local>,
+    id: jlong,
+    session_id: JString<'local>,
+) -> jlong {
+    unowned
+        .with_env(|env| -> anyhow::Result<jlong> {
+            let session_id = string(env, session_id)?;
+            let channel = registry()
+                .lock()
+                .map_err(|_| anyhow::anyhow!("native handle registry poisoned"))?
+                .get(&id)
+                .ok_or_else(|| anyhow::anyhow!("invalid native handle"))?
+                .take_display(&session_id);
+            let Some(channel) = channel else {
+                return Ok(0);
+            };
+            let handle = NEXT.fetch_add(1, Ordering::Relaxed);
+            displays()
+                .lock()
+                .map_err(|_| anyhow::anyhow!("display registry poisoned"))?
+                .insert(handle, Arc::new(channel));
+            Ok(handle)
+        })
+        .resolve::<IllegalState>()
+}
+
+/// Writes the next frame into the direct `buffer`: 9 header bytes (pts u64 LE, flags) then
+/// Annex-B data. Returns the length, 0 on timeout, -1 when the session ended, -2 when the
+/// frame did not fit (it is dropped and a keyframe requested).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_displayNextFrame<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _: JClass<'local>,
+    handle: jlong,
+    buffer: JByteBuffer<'local>,
+    timeout_ms: jint,
+) -> jint {
+    unowned
+        .with_env(|env| -> anyhow::Result<jint> {
+            let Ok(channel) = display(handle) else {
+                return Ok(-1);
+            };
+            let timeout = Duration::from_millis(timeout_ms.clamp(0, 10_000) as u64);
+            let frame = match channel.next_frame(timeout) {
+                Ok(frame) => frame,
+                Err(RecvError::Timeout) => return Ok(0),
+                Err(RecvError::Closed) => return Ok(-1),
+            };
+            let capacity = env.get_direct_buffer_capacity(&buffer)?;
+            let length = FRAME_HEADER + frame.data.len();
+            if length > capacity || length > i32::MAX as usize {
+                let _ = channel.request_keyframe();
+                return Ok(-2);
+            }
+            let address = env.get_direct_buffer_address(&buffer)?;
+            // SAFETY: `buffer` is a live direct ByteBuffer of `capacity` bytes for this call and
+            // `length <= capacity`; Kotlin does not touch it until this call returns.
+            let out = unsafe { std::slice::from_raw_parts_mut(address, length) };
+            out[..8].copy_from_slice(&frame.pts_us.to_le_bytes());
+            out[8] = frame.keyframe as u8;
+            out[FRAME_HEADER..].copy_from_slice(&frame.data);
+            Ok(length as jint)
+        })
+        .resolve::<IllegalState>()
+}
+
+/// Sends input records (see `INPUT_RECORD`) to the host.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_displaySendInput<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _: JClass<'local>,
+    handle: jlong,
+    records: JByteArray<'local>,
+) {
+    unowned
+        .with_env(|env| -> anyhow::Result<()> {
+            let bytes = env.convert_byte_array(&records)?;
+            let events = decode_input(&bytes)?;
+            if let Ok(channel) = display(handle) {
+                // A full queue drops input rather than blocking the UI thread.
+                let _ = channel.send_input(events);
+            }
+            Ok(())
+        })
+        .resolve::<IllegalState>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_displayRequestKeyframe<
+    'local,
+>(
+    mut unowned: EnvUnowned<'local>,
+    _: JClass<'local>,
+    handle: jlong,
+) {
+    unowned
+        .with_env(|_| -> anyhow::Result<()> {
+            if let Ok(channel) = display(handle) {
+                let _ = channel.request_keyframe();
+            }
+            Ok(())
+        })
+        .resolve::<IllegalState>();
+}
+
+/// Releases the channel; the session ends once no call is using it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_displayClose<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _: JClass<'local>,
+    handle: jlong,
+) {
+    unowned
+        .with_env(|_| -> anyhow::Result<()> {
+            if let Ok(mut map) = displays().lock() {
+                map.remove(&handle);
+            }
+            Ok(())
+        })
+        .resolve::<IllegalState>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(kind: u8, x: f32, y: f32) -> Vec<u8> {
+        let mut r = vec![kind, 2, 1, 0];
+        for v in [x, y, 0.0, -1.5] {
+            r.extend(v.to_le_bytes());
+        }
+        r
+    }
+
+    #[test]
+    fn input_records_decode() {
+        let mut bytes = record(1, 0.25, 0.5);
+        bytes.extend(record(8, 1.0, 0.0));
+        let events = decode_input(&bytes).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, InputKind::TouchDown);
+        assert_eq!((events[0].pointer_id, events[0].button), (2, 1));
+        assert_eq!((events[0].x, events[0].y), (0.25, 0.5));
+        assert_eq!(events[1].kind, InputKind::Scroll);
+        assert_eq!(events[1].scroll_y, -1.5);
+        assert!(decode_input(&bytes[..19]).is_err());
+        assert!(decode_input(&record(9, 0.0, 0.0)).is_err());
+    }
 }

@@ -151,4 +151,10 @@
     <string name="settings_port_apply">应用</string>
     <string name="settings_port_invalid">请填写 0 或 1024–65535</string>
     <string name="error_port_unavailable">无法监听端口 %1$d（%2$s），已改用随机端口</string>
+    <string name="device_display">扩展屏</string>
+    <string name="device_display_description">允许这台设备把本机当作它的扩展屏</string>
+    <string name="device_display_connect">作为扩展屏连接</string>
+    <string name="device_display_not_ready">需要在两台设备上都打开「扩展屏」</string>
+    <string name="display_waiting">正在等待 %1$s 创建虚拟屏…</string>
+    <string name="display_stopped">扩展屏已停止：%1$s</string>
 </resources>

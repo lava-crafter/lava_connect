@@ -16,6 +16,8 @@ Slint → controller → Linux clipboard platform layer ───┘
 - 两端 UI 各自实现、共享一套设计语言（来源 lava_note 的 MD3 Expressive 设计包），令牌、组件对照和平台差异见[界面设计](ui-design.md)。
 - Android 生命周期由 Kotlin 服务控制，Rust 不启动/停止 Android 组件。JNI 只做类型转换和安全句柄注册。平台监听不能绕过 Android 剪贴板权限模型。
 - JNI 的 JSON bytes 使用 Base64（不是整数数组），避免图像在 Java 堆上膨胀为数百万个装箱对象；线上 protobuf 仍使用原始 bytes。
-- 文字和图片在 v0.1 共用一个有界双向 control stream。独立 capability stream、文件和视频 multiplexing 是后续扩展，不创建空模块伪装实现。
+- 文字和图片共用一个有界双向 control stream。扩展屏使用第二条双向流（视频 + 输入），由 `crates/core/src/display.rs` 管理：大数据不走 JSON 事件，应用通过 `CoreHandle::take_display` 取得 `DisplayChannel`（有界队列，非阻塞发送，带超时接收），队列满或帧排队超过 60 ms 时丢到下一个关键帧。会话挂在连接上而不是地址上，以后加入 Wi-Fi 直连等新链路时只是新的候选地址来源。
+- Linux 扩展屏（`linux/app/src/display/`）：每个请求一条线程，KWin `zkde_screencast` 虚拟输出 → PipeWire → GStreamer H.264（硬件编码优先，x264 兜底）→ core；输入经 `org_kde_kwin_fake_input` 注入，坐标钳制在虚拟输出内。
+- Android 扩展屏：`DisplayActivity` + `MediaCodec` 低延迟解码，JNI 把帧直接写入 direct `ByteBuffer`；输入编码为定长二进制记录。设计与路线图见[扩展屏](second-screen.md)。
 
 首次配对仅交换认证证书、Hello、配对请求与用户确认。双方确认后写入受信任指纹并发送 Ready；只有本地信任 + 远端 Ready 的会话才可传输授权能力。重连复用固定的身份和授权，不再次显示验证码。

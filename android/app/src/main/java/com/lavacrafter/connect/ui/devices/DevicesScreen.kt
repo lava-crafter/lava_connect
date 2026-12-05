@@ -76,6 +76,7 @@ internal fun DevicesScreen(
     onGroupMember: (String, Boolean) -> Unit,
     onCopy: (String) -> Unit,
     onAddDevice: (String) -> Unit,
+    onStartDisplay: (DeviceInfo) -> Unit = {},
 ) {
     var pairingId by rememberSaveable { mutableStateOf<String?>(null) }
     var addOpen by rememberSaveable { mutableStateOf(false) }
@@ -95,6 +96,7 @@ internal fun DevicesScreen(
             onCapability = { capability, enabled -> onCapability(device.id, capability, enabled) },
             onGroupMember = { onGroupMember(device.id, it) },
             onCopy = onCopy,
+            onStartDisplay = { onStartDisplay(device) },
         )
     }
     val list: @Composable (Modifier) -> Unit = { modifier ->
