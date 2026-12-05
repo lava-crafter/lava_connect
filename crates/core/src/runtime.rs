@@ -42,6 +42,10 @@ const DISPLAY_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_RETRY: Duration = Duration::from_millis(50);
 /// Display events held for an application that is not reading them.
 const MAX_PENDING_EVENTS: usize = 256;
+/// Display streams a peer may abandon before sending `DisplayOpen` within
+/// `ABANDONED_STREAM_WINDOW` (a request replaced mid-setup); more is misbehaviour.
+const MAX_ABANDONED_STREAMS: usize = 8;
+const ABANDONED_STREAM_WINDOW: Duration = Duration::from_secs(60);
 
 type DisplayRegistry = Arc<Mutex<HashMap<String, DisplayChannel>>>;
 
@@ -2098,13 +2102,32 @@ async fn serve_connection(
     // Clipboard and pings must not wait behind video on the display stream.
     let _ = send.set_priority(1);
     let streams = async {
+        let mut abandoned: VecDeque<Instant> = VecDeque::new();
         loop {
-            let (send, mut recv) = connection.accept_bi().await?;
+            let (mut send, mut recv) = connection.accept_bi().await?;
             let open =
                 tokio::time::timeout(Duration::from_secs(5), display::read_display(&mut recv))
-                    .await??;
-            let Some(proto::display_message::Body::Open(open)) = open else {
-                bail!("display stream must start with DisplayOpen");
+                    .await;
+            let open = match open {
+                Ok(Ok(Some(proto::display_message::Body::Open(open)))) => open,
+                // A malformed stream is a protocol violation; see docs/second-screen.md.
+                Ok(Ok(Some(_))) => bail!("display stream must start with DisplayOpen"),
+                Ok(Err(error)) if !display::is_stream_error(&error) => return Err(error),
+                // Finished, reset or stalled before DisplayOpen: the peer abandoned this
+                // stream (e.g. its request was replaced). Drop only the stream; the control
+                // stream and clipboard stay up.
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                    let _ = send.reset(0u32.into());
+                    let _ = recv.stop(0u32.into());
+                    abandoned.retain(|at| at.elapsed() < ABANDONED_STREAM_WINDOW);
+                    abandoned.push_back(Instant::now());
+                    ensure!(
+                        abandoned.len() <= MAX_ABANDONED_STREAMS,
+                        "too many abandoned display streams"
+                    );
+                    tracing::debug!("display stream abandoned before DisplayOpen");
+                    continue;
+                }
             };
             tx.send(NetworkEvent::DisplayStream {
                 id: id.clone(),
@@ -2399,6 +2422,81 @@ mod tests {
                     .iter()
                     .any(|event| matches!(event, CoreEvent::DisplayStarted { .. }))
             );
+            endpoint.close(0u8.into(), b"test done");
+        });
+    }
+    #[test]
+    fn an_abandoned_display_stream_does_not_close_the_connection() {
+        let dir = crate::test_directory();
+        let victim = CoreHandle::start(CoreConfig {
+            storage_dir: dir.path().join("victim"),
+            device_name: "Victim".into(),
+            platform: "android".into(),
+            listen_port: 0,
+            storage_key: None,
+            discovery: false,
+        })
+        .unwrap();
+        let identity = Identity::load(&dir.path().join("peer"), None).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let endpoint = security::endpoint(&identity, 0).unwrap();
+            let connection = endpoint
+                .connect(
+                    ([127, 0, 0, 1], victim.listen_port()).into(),
+                    "lava-connect.local",
+                )
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            let info = proto::DeviceInfo {
+                id: identity.id(),
+                name: "Peer".into(),
+                platform: 2,
+                version: "0.1.0".into(),
+                capabilities: vec![1, 2, DISPLAY_HOST],
+                protocol_version: 1,
+            };
+            write_frame(
+                &mut send,
+                &proto::Envelope {
+                    body: Some(Body::Hello(info)),
+                },
+            )
+            .await
+            .unwrap();
+            read_frame(&mut recv).await.unwrap();
+            let abandon = |half_written: bool| {
+                let connection = connection.clone();
+                async move {
+                    // Fails once the victim has closed the connection.
+                    let Ok((mut video, _)) = connection.open_bi().await else {
+                        return;
+                    };
+                    if half_written {
+                        // The length of a DisplayOpen whose body never comes.
+                        let _ = video.write_u32(40).await;
+                        let _ = video.reset(0u32.into());
+                    } else {
+                        let _ = video.finish();
+                    }
+                }
+            };
+            abandon(true).await;
+            abandon(false).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1500), connection.closed())
+                    .await
+                    .is_err(),
+                "abandoning a display stream must not close the connection"
+            );
+            // A peer that keeps doing it is misbehaving.
+            for _ in 0..MAX_ABANDONED_STREAMS {
+                abandon(true).await;
+            }
+            tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                .await
+                .unwrap();
             endpoint.close(0u8.into(), b"test done");
         });
     }

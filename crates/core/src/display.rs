@@ -524,6 +524,12 @@ pub(crate) async fn write_display(stream: &mut quinn::SendStream, body: DisplayB
     Ok(())
 }
 
+/// Whether a `read_display` error came from the stream itself (reset, lost connection,
+/// finished mid-frame) rather than from malformed data.
+pub(crate) fn is_stream_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some()
+}
+
 /// Reads one display message; `None` when the peer finished the stream cleanly.
 pub(crate) async fn read_display(stream: &mut quinn::RecvStream) -> Result<Option<DisplayBody>> {
     let length = match stream.read_u32().await {
