@@ -63,8 +63,7 @@ object DisplaySessions {
         maxRefreshHz: Int,
     ) {
         val send = commands ?: error("Connection service is not running")
-        val replacing = (mutableStatus.value as? DisplayStatus.Active)?.display?.takeIf { it.deviceId == deviceId }
-        mutableStatus.value = DisplayStatus.Waiting(deviceId, replacing)
+        waitFor(deviceId)
         send(
             JSONObject()
                 .put("type", "request_display")
@@ -77,6 +76,12 @@ object DisplaySessions {
                 .put("max_height", maxHeight)
                 .put("max_refresh_hz", maxRefreshHz),
         )
+    }
+
+    /** The state change of [request], apart from the command so unit tests need no JSON. */
+    internal fun waitFor(deviceId: String) {
+        val replacing = (mutableStatus.value as? DisplayStatus.Active)?.display?.takeIf { it.deviceId == deviceId }
+        mutableStatus.value = DisplayStatus.Waiting(deviceId, replacing)
     }
 
     /** Ends the session from this side (the Activity closed). */
@@ -92,8 +97,16 @@ object DisplaySessions {
         mutableStatus.value = DisplayStatus.Idle
     }
 
-    fun started(display: ActiveDisplay) {
+    /**
+     * A stream opened. It is shown only if this device is waiting for it; returns the native
+     * handles the caller must close: the new one if nobody asked for it (closing ends that
+     * session), and a replaced session's that is still open.
+     */
+    fun started(display: ActiveDisplay): List<Long> {
+        val current = mutableStatus.value
+        if (current !is DisplayStatus.Waiting || current.deviceId != display.deviceId) return listOf(display.native)
         mutableStatus.value = DisplayStatus.Active(display)
+        return listOfNotNull(current.replacing?.native)
     }
 
     /** The core ended a session; returns the native handle to close if it was active. */

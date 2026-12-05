@@ -303,16 +303,17 @@ class ConnectService : Service() {
                     if (event.optString("role") != "sink") continue
                     val native = NativeCore.displayOpen(requireHandle(), event.getString("session_id"))
                     if (native != 0L) {
-                        DisplaySessions.started(
-                            ActiveDisplay(
-                                event.getString("device_id"),
-                                event.getString("session_id"),
-                                event.getInt("width"),
-                                event.getInt("height"),
-                                event.getInt("refresh_hz"),
-                                native,
-                            ),
-                        )
+                        DisplaySessions
+                            .started(
+                                ActiveDisplay(
+                                    event.getString("device_id"),
+                                    event.getString("session_id"),
+                                    event.getInt("width"),
+                                    event.getInt("height"),
+                                    event.getInt("refresh_hz"),
+                                    native,
+                                ),
+                            ).forEach { NativeCore.displayClose(it) }
                     }
                 }
 
