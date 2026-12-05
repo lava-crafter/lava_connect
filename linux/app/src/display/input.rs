@@ -92,10 +92,14 @@ impl Injector {
             let (x, y) = point.global;
             match event.kind {
                 InputKind::TouchDown => {
-                    if self.touches.insert(event.pointer_id) {
-                        target.touch_down(event.pointer_id, point);
-                        touched = true;
+                    if !self.touches.insert(event.pointer_id) {
+                        // Its TouchUp was lost (input is dropped under load): lift it first,
+                        // or this and every later tap with the finger would be a drag.
+                        target.touch_up(event.pointer_id);
+                        target.touch_frame();
                     }
+                    target.touch_down(event.pointer_id, point);
+                    touched = true;
                 }
                 InputKind::TouchMove => {
                     if self.touches.contains(&event.pointer_id) {
@@ -123,13 +127,14 @@ impl Injector {
                     let pressed = event.kind == InputKind::ButtonDown;
                     // Press where the pointer is: the sink sends the position with the button.
                     target.pointer_absolute(x, y);
-                    let changed = if pressed {
-                        self.buttons.insert(code)
-                    } else {
-                        self.buttons.remove(&code)
-                    };
-                    if changed {
-                        target.button(code, pressed);
+                    if pressed {
+                        if !self.buttons.insert(code) {
+                            // Its release was lost; without one the click would be a drag.
+                            target.button(code, false);
+                        }
+                        target.button(code, true);
+                    } else if self.buttons.remove(&code) {
+                        target.button(code, false);
                     }
                 }
                 InputKind::Scroll => {
@@ -267,6 +272,10 @@ mod tests {
             *target.0.borrow(),
             [
                 "down 0 1920 100 0 0",
+                // A second down for a held finger means its up was lost.
+                "up 0",
+                "frame",
+                "down 0 1920 100 0 0",
                 "move 0 2420 350 0.5 0.5",
                 "frame",
                 "pointer 1920 100",
@@ -275,6 +284,51 @@ mod tests {
                 "button 0x110 false",
             ]
         );
+    }
+
+    #[test]
+    fn a_lost_release_does_not_turn_later_taps_into_drags() {
+        let target = Recorder::default();
+        let mut injector = Injector::default();
+        // The batch with TouchUp and ButtonUp never arrived.
+        injector.apply(&target, AREA, &[event(InputKind::TouchDown, 0.0, 0.0)]);
+        injector.apply(&target, AREA, &[event(InputKind::ButtonDown, 0.0, 0.0)]);
+        target.0.borrow_mut().clear();
+        injector.apply(
+            &target,
+            AREA,
+            &[
+                event(InputKind::TouchDown, 0.5, 0.5),
+                event(InputKind::TouchUp, 0.5, 0.5),
+            ],
+        );
+        injector.apply(
+            &target,
+            AREA,
+            &[
+                event(InputKind::ButtonDown, 0.5, 0.5),
+                event(InputKind::ButtonUp, 0.5, 0.5),
+            ],
+        );
+        assert_eq!(
+            *target.0.borrow(),
+            [
+                "up 0",
+                "frame",
+                "down 0 2420 350 0.5 0.5",
+                "up 0",
+                "frame",
+                "pointer 2420 350",
+                "button 0x110 false",
+                "button 0x110 true",
+                "pointer 2420 350",
+                "button 0x110 false",
+            ]
+        );
+        // Nothing is left pressed.
+        target.0.borrow_mut().clear();
+        injector.release(&target);
+        assert!(target.0.borrow().is_empty());
     }
 
     #[test]
