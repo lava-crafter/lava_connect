@@ -232,6 +232,9 @@ enum Inner {
         frames: async_mpsc::Sender<(VideoFrame, Instant)>,
         feedback: Mutex<mpsc::Receiver<Feedback>>,
         dropping: Arc<AtomicBool>,
+        /// A keyframe is owed. Kept apart from the feedback queue so a burst of input that
+        /// fills the queue cannot lose it while frames are being dropped.
+        keyframe: Arc<AtomicBool>,
     },
     Sink {
         frames: Mutex<mpsc::Receiver<VideoFrame>>,
@@ -274,12 +277,23 @@ impl DisplayChannel {
         }
     }
 
-    /// Host: the next input batch or keyframe request from the sink.
+    /// Host: the next input batch or keyframe request from the sink. A keyframe request is
+    /// never lost, even when input fills the queue.
     pub fn next_feedback(&self, timeout: Duration) -> Result<Feedback, RecvError> {
-        let Inner::Host { feedback, .. } = &self.inner else {
+        let Inner::Host {
+            feedback, keyframe, ..
+        } = &self.inner
+        else {
             return Err(RecvError::Closed);
         };
-        recv(feedback, timeout)
+        if keyframe.swap(false, Ordering::Relaxed) {
+            return Ok(Feedback::KeyframeRequest);
+        }
+        let next = recv(feedback, timeout)?;
+        if next == Feedback::KeyframeRequest {
+            keyframe.store(false, Ordering::Relaxed);
+        }
+        Ok(next)
     }
 
     /// Sink: the next frame to decode.
@@ -333,6 +347,7 @@ pub(crate) enum Pump {
         frames: async_mpsc::Receiver<(VideoFrame, Instant)>,
         feedback: mpsc::SyncSender<Feedback>,
         dropping: Arc<AtomicBool>,
+        keyframe: Arc<AtomicBool>,
     },
     Sink {
         frames: mpsc::SyncSender<VideoFrame>,
@@ -346,6 +361,7 @@ pub(crate) fn channel(session_id: String, role: DisplayRole) -> (DisplayChannel,
             let (frames_tx, frames_rx) = async_mpsc::channel(HOST_QUEUE);
             let (feedback_tx, feedback_rx) = mpsc::sync_channel(FEEDBACK_QUEUE);
             let dropping = Arc::new(AtomicBool::new(false));
+            let keyframe = Arc::new(AtomicBool::new(false));
             (
                 DisplayChannel {
                     session_id,
@@ -353,12 +369,14 @@ pub(crate) fn channel(session_id: String, role: DisplayRole) -> (DisplayChannel,
                         frames: frames_tx,
                         feedback: Mutex::new(feedback_rx),
                         dropping: dropping.clone(),
+                        keyframe: keyframe.clone(),
                     },
                 },
                 Pump::Host {
                     frames: frames_rx,
                     feedback: feedback_tx,
                     dropping,
+                    keyframe,
                 },
             )
         }
@@ -394,7 +412,13 @@ impl Pump {
                 mut frames,
                 feedback,
                 dropping,
+                keyframe,
             } => {
+                // Owes the application a keyframe request; the queued message only wakes it.
+                let want_keyframe = || {
+                    keyframe.store(true, Ordering::Relaxed);
+                    let _ = feedback.try_send(Feedback::KeyframeRequest);
+                };
                 let writer = async {
                     // Set when the network side dropped a frame: wait for a keyframe.
                     let mut waiting = false;
@@ -404,7 +428,7 @@ impl Pump {
                         }
                         if queued.elapsed() > MAX_FRAME_AGE && !frame.keyframe {
                             waiting = true;
-                            let _ = feedback.try_send(Feedback::KeyframeRequest);
+                            want_keyframe();
                             continue;
                         }
                         waiting = false;
@@ -451,7 +475,7 @@ impl Pump {
                             }
                             DisplayBody::KeyframeRequest(_) => {
                                 dropping.store(true, Ordering::Relaxed);
-                                let _ = feedback.try_send(Feedback::KeyframeRequest);
+                                want_keyframe();
                             }
                             _ => bail!("unexpected display message from sink"),
                         }

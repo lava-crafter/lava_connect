@@ -472,3 +472,40 @@ fn display_events_wait_for_a_busy_application_instead_of_being_dropped() {
         _ => None,
     });
 }
+
+#[test]
+fn a_keyframe_request_is_not_lost_behind_queued_input() {
+    let dir = test_directory();
+    let host = Node::start(&dir.path().join("host"), "Desktop", "linux");
+    let sink = Node::start(&dir.path().join("sink"), "Tablet", "android");
+    pair(&host, &sink);
+    allow(&host, &sink, DISPLAY_HOST, true);
+    allow(&sink, &host, DISPLAY_SINK, true);
+    wait(|| sink.device().display_ready);
+    let (host_channel, sink_channel) = start(&host, &sink);
+    let touch = InputEvent {
+        kind: InputKind::TouchMove,
+        pointer_id: 0,
+        x: 0.5,
+        y: 0.5,
+        button: 0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+    };
+    // The host application is busy: its 64-batch input queue fills up.
+    for _ in 0..80 {
+        let _ = sink_channel.send_input(vec![touch]);
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(Duration::from_millis(300));
+    sink_channel.request_keyframe().unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        host_channel.next_feedback(Duration::from_secs(1)).unwrap(),
+        Feedback::KeyframeRequest
+    );
+    // Delta frames are dropped until the keyframe the application now knows to send.
+    assert!(host_channel.send_frame(frame(false, 10)).is_err());
+    host_channel.send_frame(frame(true, 10)).unwrap();
+    assert!(next_frame(&sink_channel).keyframe);
+}
