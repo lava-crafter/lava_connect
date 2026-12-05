@@ -417,3 +417,58 @@ fn host_can_reject_a_request() {
     });
     sink.take(|e| matches!(e, CoreEvent::ClipboardReceived { .. }).then_some(()));
 }
+
+#[test]
+fn display_events_wait_for_a_busy_application_instead_of_being_dropped() {
+    let dir = test_directory();
+    let host = Node::start(&dir.path().join("host"), "Desktop", "linux");
+    let sink = Node::start(&dir.path().join("sink"), "Tablet", "android");
+    pair(&host, &sink);
+    allow(&host, &sink, DISPLAY_HOST, true);
+    allow(&sink, &host, DISPLAY_SINK, true);
+    wait(|| sink.device().display_ready);
+    host.events.borrow_mut().extend(host.core.drain_events());
+    host.events.borrow_mut().clear();
+    // Each request after the first replaces the previous one: the host gets a
+    // DisplayRequested and a DisplayStopped per request, more than its 32-event queue, while
+    // its application reads nothing.
+    const REQUESTS: usize = 24;
+    for _ in 0..REQUESTS {
+        sink.command(Command::RequestDisplay {
+            device_id: host.id(),
+            params: PARAMS,
+        });
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(300));
+    let mut events = Vec::new();
+    wait(|| {
+        events.extend(host.core.drain_events());
+        events
+            .iter()
+            .filter(|e| matches!(e, CoreEvent::DisplayRequested { .. }))
+            .count()
+            == REQUESTS
+    });
+    // In order: the last event announces the request that is still current.
+    let last = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            CoreEvent::DisplayRequested { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let (width, height, refresh_hz) = PARAMS.fit();
+    host.command(Command::AcceptDisplay {
+        device_id: sink.id(),
+        session_id: last.clone(),
+        width,
+        height,
+        refresh_hz,
+    });
+    sink.take(|e| match e {
+        CoreEvent::DisplayStarted { session_id, .. } if *session_id == last => Some(()),
+        _ => None,
+    });
+}

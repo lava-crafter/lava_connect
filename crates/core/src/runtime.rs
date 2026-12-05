@@ -38,6 +38,10 @@ const ADDRESS_REFRESH: Duration = Duration::from_secs(30);
 /// A display request that is not answered (host) or whose stream does not arrive (sink) within
 /// this time is abandoned. Creating a KWin virtual output can take several seconds.
 const DISPLAY_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often display events that did not fit in the application's queue are retried.
+const EVENT_RETRY: Duration = Duration::from_millis(50);
+/// Display events held for an application that is not reading them.
+const MAX_PENDING_EVENTS: usize = 256;
 
 type DisplayRegistry = Arc<Mutex<HashMap<String, DisplayChannel>>>;
 
@@ -323,6 +327,9 @@ struct Actor {
     display_owners: HashMap<String, String>,
     /// Recently ended display sessions: a stream for one of them is a race, not an attack.
     recent_displays: VecDeque<String>,
+    /// Display lifecycle events the application has not had room for yet, oldest first.
+    /// Unlike `Changed`, losing one would leave a session that nobody runs.
+    pending_events: VecDeque<CoreEvent>,
 }
 
 impl Actor {
@@ -381,6 +388,7 @@ impl Actor {
             displays,
             display_owners: HashMap::new(),
             recent_displays: VecDeque::new(),
+            pending_events: VecDeque::new(),
         };
         if actor.config.discovery {
             let mdns = ServiceDaemon::new()?;
@@ -419,6 +427,8 @@ impl Actor {
         mut shutdown: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let mut retry_events = tokio::time::interval(EVENT_RETRY);
+        retry_events.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let incoming_limit = Arc::new(tokio::sync::Semaphore::new(MAX_PEERS));
         loop {
             tokio::select! {
@@ -437,6 +447,7 @@ impl Actor {
                 },
                 Some(event) = self.network_rx.recv() => { if let Err(error) = self.network_event(event) { let fatal = error.is::<PersistenceFailure>(); self.error(error.to_string()); if fatal { break; } } },
                 _ = tick.tick() => self.tick(),
+                _ = retry_events.tick(), if !self.pending_events.is_empty() => self.flush_events(),
             }
         }
         for session in self.sessions.values() {
@@ -1010,9 +1021,30 @@ impl Actor {
             .and_then(|s| s.display.as_ref())
             .map(|d| d.session_id.as_str())
     }
-    fn display_event(&self, event: CoreEvent) {
-        if self.events.try_send(event).is_err() {
-            tracing::warn!("display event dropped: receiver is busy");
+    /// Queues a display lifecycle event. It is delivered in order, retried while the
+    /// application's queue is full rather than dropped.
+    fn display_event(&mut self, event: CoreEvent) {
+        if self.pending_events.len() >= MAX_PENDING_EVENTS {
+            // The application has stopped reading; it will not run these sessions anyway.
+            tracing::warn!("display event dropped: application is not reading events");
+            return;
+        }
+        self.pending_events.push_back(event);
+        self.flush_events();
+    }
+    fn flush_events(&mut self) {
+        while let Some(event) = self.pending_events.pop_front() {
+            match self.events.try_send(event) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(event)) => {
+                    self.pending_events.push_front(event);
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.pending_events.clear();
+                    break;
+                }
+            }
         }
     }
     fn accept_display(
