@@ -53,6 +53,23 @@ fun decoderLimits(
 }
 
 /**
+ * Counts decoder failures in a row. Only a rendered frame proves the decoder works: passes
+ * that time out or skip frames waiting for a keyframe prove nothing, so they do not reset it.
+ */
+class DecoderFailures(
+    private val limit: Int = 3,
+) {
+    private var count = 0
+
+    fun rendered() {
+        count = 0
+    }
+
+    /** Records a failure; true when it is time to give up. */
+    fun failed(): Boolean = ++count >= limit
+}
+
+/**
  * Pulls frames from the core and renders them to `surface` with as little buffering as
  * MediaCodec allows. Runs until [shutdown] or the session ends; `onEnded` reports why, except
  * after [shutdown].
@@ -102,7 +119,7 @@ class DisplayDecoder(
     override fun run() {
         val frame = ByteBuffer.allocateDirect(FRAME_BUFFER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         val info = MediaCodec.BufferInfo()
-        var failures = 0
+        val failures = DecoderFailures()
         var reason: String? = null
         while (running) {
             val codec =
@@ -154,14 +171,13 @@ class DisplayDecoder(
                         val out = codec.dequeueOutputBuffer(info, 0)
                         if (out < 0) break
                         codec.releaseOutputBuffer(out, true)
+                        failures.rendered()
                     }
-                    failures = 0
                 }
             } catch (e: Exception) {
                 // A corrupt stream or a codec reset: rebuild the decoder from a keyframe.
                 Log.w(TAG, "decoder error", e)
-                failures++
-                if (failures >= 3) {
+                if (failures.failed()) {
                     reason = e.message ?: "Video decoder failed"
                     running = false
                 }
