@@ -474,6 +474,32 @@ fn display_events_wait_for_a_busy_application_instead_of_being_dropped() {
 }
 
 #[test]
+fn a_stale_session_cannot_end_the_one_that_replaced_it() {
+    let dir = test_directory();
+    let host = Node::start(&dir.path().join("host"), "Desktop", "linux");
+    let sink = Node::start(&dir.path().join("sink"), "Tablet", "android");
+    pair(&host, &sink);
+    allow(&host, &sink, DISPLAY_HOST, true);
+    allow(&sink, &host, DISPLAY_SINK, true);
+    wait(|| sink.device().display_ready);
+    let (old_host, _old_sink) = start(&host, &sink);
+    let old = old_host.session_id().to_owned();
+    // The sink rotated and asked again; the old session ends on both sides.
+    let (new_host, new_sink) = start(&host, &sink);
+    assert_ne!(new_host.session_id(), old);
+    // The old session's thread fails late and gives up on its session only.
+    host.command(Command::RejectDisplay {
+        device_id: sink.id(),
+        session_id: old,
+        reason: "encoder failed".into(),
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(host.device().display_state, "active");
+    new_host.send_frame(frame(true, 10)).unwrap();
+    assert!(next_frame(&new_sink).keyframe);
+}
+
+#[test]
 fn a_keyframe_request_is_not_lost_behind_queued_input() {
     let dir = test_directory();
     let host = Node::start(&dir.path().join("host"), "Desktop", "linux");

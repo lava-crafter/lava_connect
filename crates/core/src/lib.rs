@@ -177,7 +177,9 @@ pub enum Command {
         height: u32,
         refresh_hz: u32,
     },
-    /// Host: refuse or abandon a request (e.g. the virtual display could not be created).
+    /// Host: refuse a request or end an accepted session (e.g. the virtual display could not
+    /// be created, or the encoder failed). Only ends `session_id`: a session that has since
+    /// replaced it is left alone.
     RejectDisplay {
         device_id: String,
         session_id: String,

@@ -281,7 +281,6 @@ fn run(
     params: DisplayRequestParams,
     control: mpsc::Receiver<Control>,
 ) {
-    let mut accepted = false;
     let result = serve(
         &core,
         &device_id,
@@ -289,21 +288,18 @@ fn run(
         &device_name,
         params,
         &control,
-        &mut accepted,
     );
     let reason = match result {
         Ok(()) => return,
         Err(error) => format!("{error:#}"),
     };
     tracing::warn!(%reason, "second screen ended");
-    core(if accepted {
-        Command::StopDisplay { device_id }
-    } else {
-        Command::RejectDisplay {
-            device_id,
-            session_id,
-            reason,
-        }
+    // Names the session: by now the device may have asked again (it rotated), and a
+    // device-wide stop would end its new session instead of this one.
+    core(Command::RejectDisplay {
+        device_id,
+        session_id,
+        reason,
     });
 }
 
@@ -332,7 +328,6 @@ fn serve(
     device_name: &str,
     params: DisplayRequestParams,
     control: &mpsc::Receiver<Control>,
-    accepted: &mut bool,
 ) -> Result<()> {
     let (width, height, refresh_hz) = params.fit();
     let scale = scale_for(params.density_dpi);
@@ -385,7 +380,6 @@ fn serve(
         height,
         refresh_hz,
     });
-    *accepted = true;
     let channel = match control.recv_timeout(Duration::from_secs(15)) {
         Ok(Control::Channel(channel)) => Arc::new(channel),
         Ok(Control::Stop) => return Ok(()),
