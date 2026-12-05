@@ -146,6 +146,25 @@ class DisplayActivity : ComponentActivity() {
             }
     }
 
+    /** `singleTask`: connecting to another device reuses this screen for it. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val newId = intent.getStringExtra(EXTRA_DEVICE_ID) ?: return
+        setIntent(intent)
+        if (newId == deviceId) return
+        // One second screen at a time: end this device's before asking the other.
+        handler.removeCallbacks(sizeSettled)
+        stopDecoder()
+        DisplaySessions.stop(deviceId)
+        active = null
+        deviceId = newId
+        deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME).orEmpty()
+        requested = false
+        message.text = getString(R.string.display_waiting, deviceName)
+        message.visibility = View.VISIBLE
+        handler.post(sizeSettled)
+    }
+
     /**
      * Requests a stream shaped like the window once it is laid out, and requests a new one when
      * the window's shape no longer matches the stream (it rotated or was resized). The size is
