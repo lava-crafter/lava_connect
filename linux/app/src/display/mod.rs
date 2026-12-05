@@ -157,6 +157,8 @@ struct Session {
 pub struct DisplayManager {
     core: CoreSender,
     sessions: HashMap<String, Session>,
+    /// Ended sessions whose threads may still be removing their output, per device.
+    retiring: HashMap<String, thread::JoinHandle<()>>,
 }
 
 impl DisplayManager {
@@ -164,6 +166,7 @@ impl DisplayManager {
         Self {
             core,
             sessions: HashMap::new(),
+            retiring: HashMap::new(),
         }
     }
 
@@ -176,15 +179,21 @@ impl DisplayManager {
         device_name: impl FnOnce(&str) -> Option<String>,
     ) {
         self.sessions.retain(|_, s| !s.thread.is_finished());
+        self.retiring.retain(|_, t| !t.is_finished());
         match event {
             CoreEvent::DisplayRequested {
                 device_id,
                 session_id,
                 params,
             } => {
+                // A device asks again when its window rotates or resizes. Its new output gets
+                // the same name, so the old one must be gone first or input and position
+                // tracking could latch onto it.
                 if let Some(old) = self.sessions.remove(device_id) {
                     let _ = old.control.send(Control::Stop);
+                    self.retiring.insert(device_id.clone(), old.thread);
                 }
+                let previous = self.retiring.remove(device_id);
                 let (control, rx) = mpsc::channel();
                 let core = self.core.clone();
                 let name = device_name(device_id).unwrap_or_else(|| "Device".into());
@@ -192,7 +201,12 @@ impl DisplayManager {
                 let params = *params;
                 let thread = thread::Builder::new()
                     .name("lava-display".into())
-                    .spawn(move || run(core, device, session, name, params, rx));
+                    .spawn(move || {
+                        if let Some(previous) = previous {
+                            let _ = previous.join();
+                        }
+                        run(core, device, session, name, params, rx)
+                    });
                 match thread {
                     Ok(thread) => {
                         self.sessions.insert(
@@ -236,6 +250,7 @@ impl DisplayManager {
             {
                 let session = self.sessions.remove(device_id).unwrap();
                 let _ = session.control.send(Control::Stop);
+                self.retiring.insert(device_id.clone(), session.thread);
             }
             _ => {}
         }
@@ -245,6 +260,9 @@ impl DisplayManager {
         for (_, session) in self.sessions.drain() {
             let _ = session.control.send(Control::Stop);
             let _ = session.thread.join();
+        }
+        for (_, thread) in self.retiring.drain() {
+            let _ = thread.join();
         }
     }
 }

@@ -4,11 +4,11 @@ package com.lavacrafter.connect.display
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
-import android.util.DisplayMetrics
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -37,6 +37,9 @@ class DisplayActivity : ComponentActivity() {
         private const val EXTRA_DEVICE_ID = "device_id"
         private const val EXTRA_DEVICE_NAME = "device_name"
 
+        /** How long the window size must hold before it is requested, so a rotation can finish. */
+        private const val SETTLE_MS = 300L
+
         fun intent(
             context: Context,
             deviceId: String,
@@ -47,20 +50,28 @@ class DisplayActivity : ComponentActivity() {
     }
 
     private lateinit var deviceId: String
+    private lateinit var deviceName: String
+    private lateinit var container: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var message: TextView
     private var surfaceReady = false
     private var active: ActiveDisplay? = null
     private var decoder: DisplayDecoder? = null
 
+    /** Whether this Activity has asked for (or found) a session yet. */
+    private var requested = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val sizeSettled = Runnable { matchWindow() }
+
     // The surface forwards raw touch to the host, which performs the clicks itself.
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         deviceId = intent.getStringExtra(EXTRA_DEVICE_ID) ?: return finish()
-        val deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME).orEmpty()
-        // The virtual display is created for the current orientation.
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME).orEmpty()
+        // The window may rotate or be resized (Android 16+ ignores orientation locks on large
+        // screens), so the stream is requested for the window's laid-out size and requested
+        // again whenever that size changes shape.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 28) {
             // Use the whole panel, including beside a camera cutout.
@@ -78,13 +89,24 @@ class DisplayActivity : ComponentActivity() {
                 textSize = 18f
                 text = getString(R.string.display_waiting, deviceName)
             }
-        setContentView(
+        container =
             FrameLayout(this).apply {
                 setBackgroundColor(Color.BLACK)
-                addView(surfaceView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+                addView(
+                    surfaceView,
+                    FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER),
+                )
                 addView(message, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-            },
-        )
+                addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                    if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                        // Layout params must not change during layout.
+                        handler.post { fitSurface() }
+                        handler.removeCallbacks(sizeSettled)
+                        handler.postDelayed(sizeSettled, SETTLE_MS)
+                    }
+                }
+            }
+        setContentView(container)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -116,21 +138,55 @@ class DisplayActivity : ComponentActivity() {
                 DisplaySessions.status.collect { render(it) }
             }
         }
-        val status = DisplaySessions.status.value
-        val already = (status as? DisplayStatus.Active)?.display?.deviceId == deviceId || status == DisplayStatus.Waiting(deviceId)
-        if (!already) request()
+        requested =
+            when (val status = DisplaySessions.status.value) {
+                is DisplayStatus.Active -> status.display.deviceId == deviceId
+                is DisplayStatus.Waiting -> status.deviceId == deviceId
+                else -> false
+            }
     }
 
-    private fun request() {
-        val metrics = DisplayMetrics()
-        val (width, height) =
-            if (Build.VERSION.SDK_INT >= 30) {
-                windowManager.maximumWindowMetrics.bounds.let { it.width() to it.height() }
-            } else {
-                @Suppress("DEPRECATION")
-                windowManager.defaultDisplay.getRealMetrics(metrics)
-                metrics.widthPixels to metrics.heightPixels
-            }
+    /**
+     * Requests a stream shaped like the window once it is laid out, and requests a new one when
+     * the window's shape no longer matches the stream (it rotated or was resized). The size is
+     * the window's own, not the display's, so a window that is not full screen still fills.
+     */
+    private fun matchWindow() {
+        val width = container.width
+        val height = container.height
+        if (width <= 0 || height <= 0 || isFinishing) return
+        if (!requested) {
+            requested = true
+            request(width, height)
+            return
+        }
+        val display = active ?: return // Checked again when the requested stream starts.
+        if (DisplayGeometry.needsNewStream(width, height, display.width, display.height)) {
+            // The decoder must stop before the old session's handle is closed.
+            stopDecoder()
+            active = null
+            message.text = getString(R.string.display_waiting, deviceName)
+            message.visibility = View.VISIBLE
+            request(width, height)
+        }
+    }
+
+    /** Shows the stream at its own aspect ratio, centred, with black bars rather than stretched. */
+    private fun fitSurface() {
+        val display = active ?: return
+        val (width, height) = DisplayGeometry.fitInside(display.width, display.height, container.width, container.height)
+        val params = surfaceView.layoutParams as FrameLayout.LayoutParams
+        if (params.width != width || params.height != height) {
+            params.width = width
+            params.height = height
+            surfaceView.layoutParams = params
+        }
+    }
+
+    private fun request(
+        width: Int,
+        height: Int,
+    ) {
         val refresh =
             if (Build.VERSION.SDK_INT >= 30) {
                 display?.refreshRate
@@ -161,10 +217,13 @@ class DisplayActivity : ComponentActivity() {
             is DisplayStatus.Active -> {
                 if (status.display.deviceId != deviceId || active == status.display) return
                 active = status.display
-                // The decoder's picture is scaled to fill the screen; aspect ratios match.
                 surfaceView.holder.setFixedSize(status.display.width, status.display.height)
+                fitSurface()
                 message.visibility = View.GONE
                 startDecoder()
+                // The window may have changed while the stream was being set up.
+                handler.removeCallbacks(sizeSettled)
+                handler.postDelayed(sizeSettled, SETTLE_MS)
             }
 
             is DisplayStatus.Stopped -> {
@@ -229,6 +288,7 @@ class DisplayActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        handler.removeCallbacks(sizeSettled)
         if (!isChangingConfigurations) {
             stopDecoder()
             DisplaySessions.stop(deviceId)

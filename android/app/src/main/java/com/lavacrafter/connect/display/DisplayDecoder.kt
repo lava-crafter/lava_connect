@@ -54,7 +54,8 @@ fun decoderLimits(
 
 /**
  * Pulls frames from the core and renders them to `surface` with as little buffering as
- * MediaCodec allows. Runs until `stop()` or the session ends; `onEnded` reports why.
+ * MediaCodec allows. Runs until [shutdown] or the session ends; `onEnded` reports why, except
+ * after [shutdown].
  */
 class DisplayDecoder(
     private val native: Long,
@@ -64,9 +65,13 @@ class DisplayDecoder(
     private val onEnded: (String?) -> Unit,
 ) : Thread("lava-display-decoder") {
     @Volatile private var running = true
+
+    /** Set by [shutdown]: the owner stopped decoding on purpose and needs no `onEnded`. */
+    @Volatile private var cancelled = false
     private var lastKeyframeRequest = 0L
 
     fun shutdown() {
+        cancelled = true
         running = false
     }
 
@@ -165,6 +170,6 @@ class DisplayDecoder(
                 runCatching { codec.release() }
             }
         }
-        onEnded(reason)
+        if (!cancelled) onEnded(reason)
     }
 }

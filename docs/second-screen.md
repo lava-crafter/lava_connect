@@ -84,7 +84,12 @@
 
 ## Android 实现
 
-- `DisplayActivity`：全屏沉浸、常亮、锁定开始时的方向；`SurfaceView` + `MediaCodec("video/avc")`，API 30+ 开 `KEY_LOW_LATENCY`。
+- `DisplayActivity`：全屏沉浸、常亮；`SurfaceView` + `MediaCodec("video/avc")`，API 30+ 开 `KEY_LOW_LATENCY`。
+- 方向与尺寸：不锁方向（targetSdk 36+ 在大屏上系统本来就忽略方向锁）。请求尺寸取窗口布局后的实际大小（不是整块屏幕，分屏/小窗也对），
+  并等 300 ms 不再变化才发，避免在旋转动画中途测量。画面按流的宽高比居中显示、两侧留黑边，不拉伸。
+  窗口形状和流的宽高比相差超过 3%（旋转、分屏调整）时，先停解码再重新请求；core 以「replaced by a new request」结束旧会话，
+  `DisplaySessions` 在 `Waiting.replacing` 里认出旧会话并只关闭其句柄，界面不退出。主机等旧会话的线程删掉旧虚拟输出后再创建新的（同名输出会让位置和输入跟踪认错）。
+  代价：每次旋转都会重建虚拟输出，上面的窗口会被 KWin 移回其他屏幕；不想跟随旋转可以关掉平板的自动旋转。
 - JNI 直接把帧写进 direct `ByteBuffer`（前 9 字节为 pts + 标志），避免每帧分配和 JSON/Base64。
 - `DisplayInput`：`MotionEvent` → 定长二进制事件批（纯函数，可单测）。
 - 设备详情：对端 Hello 含 `DISPLAY_HOST` 且双方授权时，显示「作为扩展屏连接」；能力开关增加「扩展屏」。

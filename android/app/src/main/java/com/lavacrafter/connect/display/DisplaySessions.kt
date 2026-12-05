@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.lavacrafter.connect.display
 
+import com.lavacrafter.connect.nativecore.NativeCore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,8 +20,10 @@ data class ActiveDisplay(
 sealed interface DisplayStatus {
     data object Idle : DisplayStatus
 
+    /** A request is in flight; `replacing` is the session it supersedes until the core ends it. */
     data class Waiting(
         val deviceId: String,
+        val replacing: ActiveDisplay? = null,
     ) : DisplayStatus
 
     data class Active(
@@ -44,6 +47,11 @@ object DisplaySessions {
     /** Sends a core command; set by ConnectService while its core runs. */
     @Volatile var commands: ((JSONObject) -> Unit)? = null
 
+    /**
+     * Requests a stream. A session already showing for this device is replaced: the core ends
+     * it when it sends the new request, and [stopped] then hands back its handle without ending
+     * the screen. The caller must have stopped decoding it.
+     */
     fun request(
         deviceId: String,
         width: Int,
@@ -55,7 +63,8 @@ object DisplaySessions {
         maxRefreshHz: Int,
     ) {
         val send = commands ?: error("Connection service is not running")
-        mutableStatus.value = DisplayStatus.Waiting(deviceId)
+        val replacing = (mutableStatus.value as? DisplayStatus.Active)?.display?.takeIf { it.deviceId == deviceId }
+        mutableStatus.value = DisplayStatus.Waiting(deviceId, replacing)
         send(
             JSONObject()
                 .put("type", "request_display")
@@ -73,11 +82,13 @@ object DisplaySessions {
     /** Ends the session from this side (the Activity closed). */
     fun stop(deviceId: String) {
         runCatching { commands?.invoke(JSONObject().put("type", "stop_display").put("device_id", deviceId)) }
-        val current = mutableStatus.value
-        if (current is DisplayStatus.Active && current.display.deviceId == deviceId) {
-            com.lavacrafter.connect.nativecore.NativeCore
-                .displayClose(current.display.native)
-        }
+        val native =
+            when (val current = mutableStatus.value) {
+                is DisplayStatus.Active -> current.display.takeIf { it.deviceId == deviceId }?.native
+                is DisplayStatus.Waiting -> current.replacing?.takeIf { it.deviceId == deviceId }?.native
+                else -> null
+            }
+        native?.let { NativeCore.displayClose(it) }
         mutableStatus.value = DisplayStatus.Idle
     }
 
@@ -92,6 +103,12 @@ object DisplaySessions {
         reason: String,
     ): Long? {
         val current = mutableStatus.value
+        val replaced = (current as? DisplayStatus.Waiting)?.replacing?.takeIf { it.sessionId == sessionId }
+        if (replaced != null) {
+            // The session this device's new request replaced; the screen stays open.
+            mutableStatus.value = DisplayStatus.Waiting(replaced.deviceId)
+            return replaced.native
+        }
         val native = (current as? DisplayStatus.Active)?.display?.takeIf { it.sessionId == sessionId }?.native
         val ours =
             when (current) {
