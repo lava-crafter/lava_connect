@@ -33,6 +33,8 @@
 
 - 帧 = u32 长度 + protobuf `DisplayMessage`，上限 4 MiB，与控制流的 Envelope 完全分开。
 - 首帧必须是 `DisplayOpen{session_id, 实际宽高, 帧率, 编码}`，且匹配平板正在等待的请求；否则：最近刚结束的会话只重置该流，其他情况视为协议违规并关闭连接。
+  在 `DisplayOpen` 之前就结束、被重置或 5 秒内没写完的流（请求被替换时主机会中途放弃）只重置该流，控制流和剪贴板不受影响；
+  60 秒内超过 8 条这样的流视为异常，关闭连接。首帧格式错误或不是 `DisplayOpen` 仍是协议违规。
 - 主机 → 平板：`DisplayFrame{pts_us, keyframe, data}`，H.264 Annex-B，一帧一个 access unit，关键帧带 SPS/PPS。
 - 平板 → 主机：`DisplayInput{events}`、`DisplayKeyframeRequest`。
 - 输入事件：触摸 down/move/up/cancel、指针移动、按键、滚轮；坐标是虚拟屏内归一化的 0..1。主机 core 校验有限值、范围、批大小（≤ 64），每秒超过 2000 个事件的部分直接丢弃。
@@ -45,6 +47,7 @@
 - 每条流的接收窗口降到 512 KiB，限制在途数据量。
 - 主机 core 的发送队列只有 2 帧；帧在队列里超过 60 ms，或队列已满，就丢弃，并一直丢到下一个关键帧，同时通知主机应用强制出关键帧。
 - 平板解码出错、或首帧不是关键帧时，发送 `DisplayKeyframeRequest`。
+- 主机 core 收到关键帧请求（或因帧过期开始丢帧）时置一个标志位，`next_feedback` 优先返回它；反馈队列被输入挤满也不会丢掉关键帧请求。
 - KWin 只在画面有变化时才产生 PipeWire 帧；`pipewiresrc keepalive-time` 让静止画面也能定期出帧，关键帧请求才有响应。
 
 ## 应用接口
@@ -54,6 +57,9 @@
 - 命令：`RequestDisplay`（平板）、`AcceptDisplay` / `RejectDisplay`（主机）、`StopDisplay`（双方）。
 - 请求 30 秒内没有建立视频流（包括主机创建虚拟输出的时间），两端都放弃。
 - 事件：`DisplayRequested`（主机）、`DisplayStarted`（双方，带实际参数）、`DisplayStopped`。
+  这三种事件不会因为应用的事件队列满而丢弃：core 按顺序暂存，每 50 ms 重试（`Changed` 等事件仍可丢）。
+- `RejectDisplay` 带 `session_id`，也用于结束已接受的会话（编码失败等）；只结束这一个会话，不会误伤设备随后的新请求。
+  `StopDisplay` 按设备结束当前会话，只用于用户主动停止。
 - 收到 `DisplayStarted` 后，`CoreHandle::take_display(session_id)` 取得 `DisplayChannel`：
   - 主机：`send_frame`（非阻塞，队列满返回 `Full`）、`next_feedback(timeout)`（输入批或关键帧请求）。
   - 平板：`next_frame(timeout)`、`send_input`、`request_keyframe`。
@@ -74,7 +80,8 @@
   不绑定会落到别的屏幕，所以**绑定失败就销毁设备**，触摸退回 fake_input。这样 libinput / KWin 把它当真触摸屏：出现在「系统设置 → 触摸屏」，
   `tabletModeAvailable` 变为 true，Plasma 能自动进入触摸模式（KWin 的全局行为，主屏也会变）。读回必须关掉 zbus 的属性缓存，KWin 改属性时不一定发 PropertiesChanged。
   权限可用 `linux/packaging/udev/60-lava-connect-uinput.rules`（`uaccess`，默认不安装）。实现参考了 inputtino（MIT）和 Weylus 的思路，未复制代码。
-- `input.rs`：指针、按键、滚轮始终走 `org_kde_kwin_fake_input`；没有 uinput 时触摸也走它。归一化坐标映射到虚拟输出逻辑矩形并钳制在其内部，**远端无法点击主屏**。键盘不在第一期范围（fake_input v4 已有 `keyboard_key`，以后接平板实体键盘时再加）。
+- `input.rs`：同一触点或按键在未松开时再次按下，说明松开事件丢了（输入在负载高时会被丢弃），先补发松开再按下，避免之后每次点击都变成拖动。
+  指针、按键、滚轮始终走 `org_kde_kwin_fake_input`；没有 uinput 时触摸也走它。归一化坐标映射到虚拟输出逻辑矩形并钳制在其内部，**远端无法点击主屏**。键盘不在第一期范围（fake_input v4 已有 `keyboard_key`，以后接平板实体键盘时再加）。
 - 受限接口需要 desktop 文件声明 `X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input`；
   KWin 用 `Exec` 第一个参数的规范路径匹配可执行文件，所以 `Exec` 必须是绝对路径（`/usr/bin/lava-connect`）。
   开发时用 `scripts/install-dev-desktop.sh` 生成指向 `target/` 的 desktop 文件。部分会话（例如设置了
@@ -92,6 +99,9 @@
   代价：每次旋转都会重建虚拟输出，上面的窗口会被 KWin 移回其他屏幕；不想跟随旋转可以关掉平板的自动旋转。
 - JNI 直接把帧写进 direct `ByteBuffer`（前 9 字节为 pts + 标志），避免每帧分配和 JSON/Base64。
 - `DisplayInput`：`MotionEvent` → 定长二进制事件批（纯函数，可单测）。
+- `DisplaySessions.started` 只接受本机正在等待的那个会话，其他的交还句柄关闭（关闭即结束会话）。
+- `DisplayActivity` 是 `singleTask`：对另一台设备点「作为扩展屏连接」时，在 `onNewIntent` 中结束当前设备的会话，再请求新设备。
+- 解码器连续 3 次出错（期间没有渲染出任何一帧）即放弃并提示，不会无限重建。
 - 设备详情：对端 Hello 含 `DISPLAY_HOST` 且双方授权时，显示「作为扩展屏连接」；能力开关增加「扩展屏」。
 
 ## 链路无关（为 Wi-Fi 直连预留）
