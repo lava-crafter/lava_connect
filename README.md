@@ -53,6 +53,7 @@ bash scripts/build-android.sh
 该脚本先编译并打包 `liblava_connect.so`，并检查 APK 中确实包含该库。首版 APK 仅支持 `arm64-v8a`，输出为 `android/app/build/outputs/apk/debug/app-debug.apk`（开发调试签名）；原生库输出为 `android/app/src/main/jniLibs/arm64-v8a/liblava_connect.so`。
 
 Android Release 使用外部 `release-signing.properties` 和 keystore。默认位置为 `~/.android/release-signing.properties` 与 `~/.android/my-release-key.jks`；可用 Gradle 属性 `-PlavaConnectSigningProperties=...`、`-PlavaConnectKeystore=...` 或环境变量 `LAVA_CONNECT_SIGNING_PROPERTIES`、`LAVA_CONNECT_KEYSTORE` 覆盖路径。签名密码只放在本机配置中，不要提交到仓库。
+`bash scripts/build-android.sh release` 只构建签名的 release APK。
 仅运行 Gradle 而未提供 native 库时，最多只能验证 Kotlin/UI 构建，产出的 APK **不能用于连接功能**。
 
 打开应用并启动连接服务，按上面的流程配对。复制文字或图片后切回应用，点击发送剪贴板。
@@ -60,6 +61,19 @@ Android Release 使用外部 `release-signing.properties` 和 keystore。默认�
 后台收到的文字和图片会直接尝试写入 Android 剪贴板，不需要打开应用或 Shizuku；若系统写入抛出异常，保留最新一条内容并在回到前台时重试。后台读取仍受系统限制；写入接口无成功回执，OEM / 策略静默拒绝及锁屏行为仍需真机确认。图片通过受限 FileProvider URI 提供，接收应用需要支持粘贴图片。
 Android 17 / API 37 需要用户授予「本地网络」权限；通知权限仅在启动服务时按需请求。
 可选的后台自动读取（应用内「Background reading → Set up」）采用 KDE Connect 的方式：其他应用复制时，系统拒绝通知本应用并在日志里留下一条 `ClipboardService` 错误；应用通过 `READ_LOGS` 发现这条日志后，短暂打开一个透明窗口，获得焦点后读取并发送剪贴板。所需的 `READ_LOGS` 和悬浮窗权限可借助 Shizuku 一键授予（也可以用 adb 手动授予），授权后需重启应用；授权会持久保存，之后不再依赖 Shizuku。标记为敏感的内容（如密码）不会自动发送。每次复制会短暂抢占焦点，输入法可能收起。该功能尚未经过真机验收，见[状态](docs/release-status.md)。
+
+## 一键构建 Release
+
+```sh
+bash scripts/build-release.sh          # Android + Linux
+bash scripts/build-release.sh android  # 只构建 Android
+bash scripts/build-release.sh linux    # 只构建 Linux
+```
+
+依赖与签名配置同上。产物在 `dist/`：
+
+- `lava-connect-<版本>-android-arm64-v8a.apk`：已签名的 release APK。
+- `linux-<架构>/lava-connect`：Linux 可执行文件；同目录的 `lava-connect.desktop` 是启动器，复制到 `~/.local/share/applications/` 后会出现在应用菜单，扩展屏也需要它。启动器记录了绝对路径，移动 `dist/` 或仓库后需重新生成。
 
 ## 开发与验证
 
