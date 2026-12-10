@@ -19,6 +19,7 @@ Slint → controller → Linux clipboard platform layer ───┘
 - 文字和图片共用一个有界双向 control stream。扩展屏使用第二条双向流（视频 + 输入），由 `crates/core/src/display.rs` 管理：大数据不走 JSON 事件，应用通过 `CoreHandle::take_display` 取得 `DisplayChannel`（有界队列，非阻塞发送，带超时接收），队列满或帧排队超过 60 ms 时丢到下一个关键帧。会话挂在连接上而不是地址上，以后加入 Wi-Fi 直连等新链路时只是新的候选地址来源。
 - Linux 扩展屏（`linux/app/src/display/`）：每个请求一条线程，KWin `zkde_screencast` 虚拟输出 → PipeWire → GStreamer H.264（硬件编码优先，x264 兜底）→ core；输入经 `org_kde_kwin_fake_input` 注入，坐标钳制在虚拟输出内。
 - Wi-Fi 直连（`crates/core/src/runtime/link.rs`）：core 决定何时把与某台设备的连接迁到 Wi-Fi Direct、谁建组、生成凭据并协商；平台只负责建组 / 加入（Android `WifiP2pManager`，Linux NetworkManager），通过 `LinkRequested` / `LinkReleased` 事件和 `LinkPrepared` / `LinkJoined` / `LinkFailed` 命令与 core 交互。加入方在组上拨号并携带一次性 token，两端据此用新连接替换旧连接；链路断开后由常规重连回到 LAN。详见 [Wi-Fi 直连](wifi-direct.md)。
+- 链路选择（`runtime/select.rs`）：一个会话可有主连接和另一种路径上的备用连接。发起扩展屏的一方按纯函数 `decide()` 决定测量、建立直连、切换或留在局域网，测量流请对端按需求速率发送 1 秒；结论按地点记在信任库。扩展屏会话挂在设备上，换连接时由主机用 `DisplayOpen.resume` 在新连接上继续。详见 [链路选择](link-selection.md)。
 - Android 扩展屏：`DisplayActivity` + `MediaCodec` 低延迟解码，JNI 把帧直接写入 direct `ByteBuffer`；输入编码为定长二进制记录。设计与路线图见[扩展屏](second-screen.md)。
 
 首次配对仅交换认证证书、Hello、配对请求与用户确认。双方确认后写入受信任指纹并发送 Ready；只有本地信任 + 远端 Ready 的会话才可传输授权能力。重连复用固定的身份和授权，不再次显示验证码。

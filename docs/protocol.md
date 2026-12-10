@@ -7,7 +7,7 @@
 QUIC 端点绑定双栈 `[::]`（`IPV6_V6ONLY=false`），同一端口同时服务 IPv4 与 IPv6；系统禁用 IPv6 时回退为仅 IPv4。mDNS 解析优先使用 IPv4 地址，IPv6 地址作为备选（链路本地地址带上收到记录的接口 scope）。
 手动输入的地址（`1.2.3.4`、`1.2.3.4:5`、`2001:db8::1`、`[2001:db8::1]:5`、链路本地需带接口 `fe80::1%wlan0`；省略端口时为 45893）不预设 id：拨号后由 TLS 证书得出对端身份并自动发起配对。配对后地址写入信任库 `address` 字段，之后按该地址重连时严格校验已固定的指纹。仅一端知道地址时由该端拨号，不受 mDNS「较小 id 拨号」规则限制；双方同时拨号产生重复会话时，两端都保留由较小 id 一方发起的连接。
 
-QUIC 使用 TLS 1.3、ALPN `lava-connect/1`，两端都必须提供证书并证明私钥持有。最多两个并发双向流：第一个是控制流，第二个只用于扩展屏视频流（由主机打开）；Wi-Fi 直连不新增流，只换一条 QUIC 连接；无单向流、无 0-RTT。每条流的接收窗口 512 KiB，控制流发送优先级高于视频流。
+QUIC 使用 TLS 1.3、ALPN `lava-connect/1`，两端都必须提供证书并证明私钥持有。最多四个并发双向流：第一个是控制流，其余按首帧分为扩展屏视频流（由主机打开）和测量流；无单向流、无 0-RTT。每条流的接收窗口 512 KiB，控制流发送优先级高于视频流。
 控制流帧 = 网络字节序 u32 长度 + protobuf Envelope；长度上限 8 MiB + 4096。长度先验证后分配。
 
 1. 首帧 Hello，协商协议版本与 text/image capabilities。v1 不接受其他版本。
@@ -19,6 +19,7 @@ QUIC 使用 TLS 1.3、ALPN `lava-connect/1`，两端都必须提供证书并证�
 6. 扩展屏（v1 additive）：能力 `DISPLAY_HOST = 3`（Linux）、`DISPLAY_SINK = 4`（Android），每设备默认关闭。Ready.allowed 只向在 Hello 中公布了对应角色的 peer 发送 3/4，因为 v0.1 peer 遇到未知值会断开。平板发 `DisplayRequest`，主机接受时直接打开视频流，首帧 `DisplayOpen` 携带实际宽高、帧率和编码（QUIC 不保证不同流之间的顺序，所以接受参数不走控制流）；拒绝或结束都用 `DisplayStop`。视频流帧 = u32 长度 + protobuf `DisplayMessage`，上限 4 MiB。未授权或不匹配的视频流：最近结束的会话只重置该流，其他情况关闭连接。完整设计见[扩展屏](second-screen.md)。
 
 7. Wi-Fi 直连（v1 additive）：能力 `WIFI_DIRECT = 7`，每设备默认关闭；Hello 新增 `link_roles`（`LINK_HOST` 能建组 / `LINK_JOIN` 能加入）和 `link_token`。`Ready.allowed` 与链路消息只发给 Hello 中公布了 7 的 peer。控制流新增 `LinkPropose`（发起方生成 `DIRECT-xy-…` 网络名和密码，指明谁建组）、`LinkAccept`、`LinkHostReady`（组地址、端口、频率、一次性 token）、`LinkClose`。加入方加入组后向组地址拨号，Hello 带 token；两端凭同一 token 认出这条连接并用它替换原连接（无 token 的连接不能替换直连连接）；过期或不匹配的 token 连接直接关闭。完整设计见 [Wi-Fi 直连](wifi-direct.md)。
+8. 链路选择（v1 additive，只与公布了 7 的 peer 使用）：一台设备可同时有两条连接（主连接 + 另一种路径上的备用连接），两条上来的消息都接受，只在主连接上发送。直连连接建好后先作为备用；`PathSelect{direct}` 让对端把主连接换成指定的那种（对端若还没登记该连接，5 秒内补做）。额外双向流首帧可以是 `DisplayOpen` 或 `ProbeRequest{rate_kbps, duration_ms}`：后者请对端以该速率发送 `ProbeData{sent_us, padding}` 直到时长结束再结束流（速率 ≤ 100 Mbit/s，时长 ≤ 2 s，每连接 2 秒最多一次）。`DisplayOpen.resume` 表示在新连接上继续同一扩展屏会话，首帧为关键帧。Hello 新增 `wired`、`place`（Linux 端：本连接接口是否有线；默认网关 MAC + 子网的 SHA-256 前 16 字节）。详见 [链路选择](link-selection.md)。
 
 剪贴板类型：UTF-8 `text/plain`、`image/png`，最大 8 MiB。
 PNG 必须有完整 IHDR/IEND，尺寸限制为 1600 万像素；核心不解码图像像素，平台层负责实际解码。

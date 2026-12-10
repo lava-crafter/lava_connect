@@ -60,13 +60,13 @@ NM 暴露 `org.freedesktop.NetworkManager.Device.WifiP2P`（`StartFind`、`StopF
   → 控制流 LinkHostReady{link_id, 地址, 端口, 频率, token}
   → Linux core: LinkRequested{role=join} → NM 加入 → LinkJoined
   → Linux core 用平板的组地址（Android GO 通常为 192.168.49.1）拨号，Hello 带 link_token
-  → 两端核对 token：新连接替换旧连接（close_soon），Device.link = "wifi_direct"
-  → 之后才发 DisplayRequest；扩展屏直接跑在直连上
+  → 两端核对 token：新连接作为备用连接加入（见 [链路选择](link-selection.md)）
+  → 由链路选择决定是否切过去（PathSelect）；手动「直接连接」立即切；局域网连接保留为备用
 失败（任一步超时 20 s）：LinkClose，保持 LAN，记录失败，该设备 10 分钟内不再自动尝试
 ```
 
-- **先升级再开扩展屏**：会话挂在连接上，替换连接会结束扩展屏。顺序放在开始前就不会打断画面；运行中升级时扩展屏按现有逻辑从关键帧重新开始。
-- **直连断开**：平台报告 `LinkDown`（或 QUIC 超时）→ core 立即关闭该连接 → 现有重连逻辑按 mDNS / 保存的地址回到 LAN。
+- **何时建立直连**由 [链路选择](link-selection.md) 决定：扩展屏开始前先测局域网，不够才建立直连并测量，更好才切换。运行中切换时扩展屏在新连接上继续（`DisplayOpen.resume`），不会重新开始。
+- **直连断开**：平台报告 `LinkFailed`（或 QUIC 超时）→ core 关闭该连接，立即改用备用的局域网连接；没有备用时由现有重连逻辑回到 LAN。
 - **空闲拆除**：因扩展屏自动建立的链路，扩展屏结束 2 分钟后拆除，省电，也让 Linux 网卡回到原来的网络；手动「直接连接」的链路保持到手动断开。
 - 自动尝试失败后 10 分钟内扩展屏直接走 LAN；手动尝试失败则提示原因。
 

@@ -15,5 +15,6 @@
 
 - 扩展屏第一期（开发中，未真机验收）：Android 平板作为 KDE Plasma 6 Wayland 的扩展屏。协议新增 `DISPLAY_HOST` / `DISPLAY_SINK` 能力（默认关闭）、`DisplayRequest` / `DisplayStop` 和第二条 QUIC 视频流；Linux 使用 KWin 虚拟输出 + GStreamer H.264（NVENC / VA-API / x264 / OpenH264 自动选择），触摸和鼠标经 fake_input 注入且限制在虚拟屏内；Android 使用 MediaCodec 低延迟解码。有 uinput 权限时，触摸经绑定到虚拟屏的 uinput 虚拟触摸屏注入，Plasma 可识别为触摸屏并切换触摸模式（附可选 udev 规则）。平板旋转或窗口大小变化时按新形状重新建立扩展屏，画面按比例显示，不再出现只占一半或拉伸。新增 `--second-screen-test` 和 `scripts/install-dev-desktop.sh`；desktop 文件 `Exec` 改为绝对路径并声明 `X-KDE-Wayland-Interfaces`。
 - Wi-Fi 直连第一版（开发中，未真机验收）：已配对设备两端都打开「Wi-Fi 直连」后，可把连接迁到 Wi-Fi Direct，不经过路由器；扩展屏开始前自动迁移，失败回落 LAN。协议新增能力 `WIFI_DIRECT = 7`（默认关闭）、Hello 的 `link_roles` / `link_token` 和 `LinkPropose` / `LinkAccept` / `LinkHostReady` / `LinkClose`。Android 10+ 用 `WifiP2pManager` 按 core 给定的网络名和密码建组；Linux 通过 NetworkManager 以临时连接加入（不改默认路由和 DNS，不抢占正在使用的 Wi-Fi）。
+- 链路选择（开发中，未真机验收）：扩展屏开始前先测量局域网是否够用（按扩展屏码率发 1 秒），不够才建立 Wi-Fi 直连并测量，更好才切换；每个地点的结论记住 7 天；可设为「总是使用直连」；两端显示所选连接的原因和测得的速率。同一设备可同时保持局域网和直连两条连接，直连断开时立即改用局域网；运行中的扩展屏随连接切换继续，不会退出。协议新增 `PathSelect`、`ProbeRequest` / `ProbeData`、`DisplayOpen.resume`、Hello 的 `wired` / `place`，每连接双向流上限 4。
 
 真实设备验收和独立安全审计未完成，不是稳定版发布声明。
