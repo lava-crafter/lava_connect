@@ -258,6 +258,8 @@ component DeviceDetail inherits ScrollView {
                     ? @tr("Connected over Wi-Fi Direct ({} MHz)", root.device.direct-frequency)
                     : root.device.direct-state == "up"
                     ? @tr("Connected over Wi-Fi Direct")
+                    : root.device.direct-state == "standby"
+                    ? @tr("Wi-Fi Direct is ready; the LAN is in use")
                     : root.device.direct-state == "connecting"
                     ? @tr("Setting up Wi-Fi Direct…")
                     : root.device.direct-enabled && !root.device.direct-ready && root.device.state == "connected"
@@ -268,6 +270,21 @@ component DeviceDetail inherits ScrollView {
                     y: (parent.height - self.height) / 2;
                     toggled(on) => { App.capability(root.device.id, 7, on); }
                 }
+            }
+            if root.device.direct-enabled: ListRow {
+                title: @tr("Always use Wi-Fi Direct");
+                description: @tr("For the second screen, without measuring the LAN first");
+                Switch {
+                    checked: root.device.prefer-direct;
+                    y: (parent.height - self.height) / 2;
+                    toggled(on) => { App.prefer-direct(root.device.id, on); }
+                }
+            }
+            if root.device.link-reason != "": Text {
+                text: root.device.link-reason;
+                font-size: Theme.body-small;
+                color: Theme.c.on-surface-variant;
+                wrap: word-wrap;
             }
             if root.device.direct-ready: HorizontalLayout {
                 alignment: start;

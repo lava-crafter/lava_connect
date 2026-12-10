@@ -23,9 +23,13 @@ export struct DeviceRow {
     direct-supported: bool,
     direct-enabled: bool,
     direct-ready: bool,
-    // "idle", "connecting" or "up"; frequency in MHz while up (0 if unknown).
+    // "idle", "connecting", "standby" (up, LAN in use) or "up"; frequency in MHz (0 if unknown).
     direct-state: string,
     direct-frequency: int,
+    // Use Wi-Fi Direct for the second screen without measuring the LAN first.
+    prefer-direct: bool,
+    // Why the connection uses its path, localized; empty if not chosen yet.
+    link-reason: string,
 }
 
 export struct GroupRow { id: string, name: string, members: int }
@@ -78,6 +82,7 @@ export global App {
     callback stop-display(string /* device id */);
     // Start (true) or end (false) a Wi-Fi Direct link with the device.
     callback link(string /* device id */, bool);
+    callback prefer-direct(string /* device id */, bool);
     callback group-action(string /* select | create | join | delete */, string /* name */, string /* group id */);
     callback group-member(string /* group id */, string /* device id */, bool);
     callback send-clipboard();

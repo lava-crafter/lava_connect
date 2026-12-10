@@ -362,6 +362,13 @@ fn wire_callbacks(ui: &MainWindow, tx: &mpsc::Sender<Intent>, settings: &Rc<RefC
         }));
     });
     let send = tx.clone();
+    app.on_prefer_direct(move |id, enabled| {
+        let _ = send.send(core(Command::SetPreferDirect {
+            device_id: id.to_string(),
+            enabled,
+        }));
+    });
+    let send = tx.clone();
     app.on_group_action(move |action, name, group_id| {
         let command = match action.as_str() {
             "create" => Command::CreateGroup {
@@ -828,6 +835,60 @@ fn device_row(d: &lava_core::Device) -> DeviceRow {
         direct_ready: d.direct_ready,
         direct_state: d.direct_state.clone().into(),
         direct_frequency: d.direct_frequency_mhz as i32,
+        prefer_direct: d.prefer_direct,
+        link_reason: link_reason(d).into(),
+    }
+}
+
+/// Why the connection uses its path, after the core chose one (docs/link-selection.md).
+fn link_reason(d: &lava_core::Device) -> String {
+    if d.state != "connected" {
+        return String::new();
+    }
+    let rate = |kbps: u32| format!("{:.1} Mbit/s", f64::from(kbps) / 1000.0);
+    match d.link_reason.as_str() {
+        "lan_sufficient" => format!(
+            "{} ({})",
+            t("Using the LAN: it is fast enough", "使用局域网：速度足够"),
+            rate(d.lan_kbps)
+        ),
+        "lan_slow" => format!(
+            "{} ({}, {} {})",
+            t(
+                "Using Wi-Fi Direct: the LAN was too slow",
+                "使用直连：局域网太慢"
+            ),
+            rate(d.lan_kbps),
+            t("direct", "直连"),
+            rate(d.direct_kbps)
+        ),
+        "direct_not_faster" => t(
+            "Using the LAN: Wi-Fi Direct was not faster",
+            "使用局域网：直连并不更快",
+        )
+        .into(),
+        "direct_unreachable" => t(
+            "Using the LAN: Wi-Fi Direct could not be used here",
+            "使用局域网：这里用不了直连",
+        )
+        .into(),
+        "direct_slow" => t(
+            "Back on the LAN: Wi-Fi Direct slowed down",
+            "已回到局域网：直连变慢了",
+        )
+        .into(),
+        "remembered" => t(
+            "Chosen as last time at this place",
+            "按上次在此处的结果选择",
+        )
+        .into(),
+        "preferred" => t("Using Wi-Fi Direct as set", "按设置使用直连").into(),
+        "timed_out" => t(
+            "Choosing the connection took too long; kept the current one",
+            "选择连接超时，保持当前连接",
+        )
+        .into(),
+        _ => String::new(),
     }
 }
 

@@ -383,3 +383,12 @@ msgstr "直接连接"
 
 msgid "End Wi-Fi Direct"
 msgstr "断开直连"
+
+msgid "Wi-Fi Direct is ready; the LAN is in use"
+msgstr "直连已就绪，目前使用局域网"
+
+msgid "Always use Wi-Fi Direct"
+msgstr "总是使用直连"
+
+msgid "For the second screen, without measuring the LAN first"
+msgstr "扩展屏不先测量局域网，直接使用直连"
