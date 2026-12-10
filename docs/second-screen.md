@@ -107,15 +107,15 @@
 ## 链路无关（为 Wi-Fi 直连预留）
 
 - 扩展屏会话挂在**会话**上，不挂在地址上。链路切换 = 旧连接断开 → 会话结束 → 平板自动重新请求（从关键帧开始），不依赖 QUIC 连接迁移。
-- `Device.link` 显示当前连接走的链路（第一期固定 `lan`）。以后的 Wi-Fi 直连只是新的候选地址来源（mdns / manual / wifi_direct，带优先级），现有的重复会话合并规则负责保留更好的那条。
-- Wi-Fi 直连自带的 WPA2 不承担身份信任，身份仍只靠 TLS 证书固定。Linux 端可通过 NetworkManager 的 `Device.WifiP2P` D-Bus 接口实现。
+- `Device.link` 显示当前连接走的链路（`lan` 或 `wifi_direct`）。两端都打开「Wi-Fi 直连」时，平板请求扩展屏会先建立直连、在新连接上发出请求（失败则回落 LAN），避免画面开始后再换连接。见 [Wi-Fi 直连](wifi-direct.md)。
+- Wi-Fi 直连自带的 WPA2 不承担身份信任，身份仍只靠 TLS 证书固定。
 
 ## 路线图（不在第一期）
 
 - 二期：平板扬声器（PipeWire 虚拟 sink → Opus → AudioTrack，作为同一视频流里的新消息）。
 - 三期：xdg-desktop-portal ScreenCast(VIRTUAL) + RemoteDesktop/libei fallback；手写笔压感（在现有 uinput 路径上加数位板设备，同样绑定输出）。
 - 四期：平板为主机（Shizuku shell 权限下的 VirtualDisplay、输入注入、系统音频采集；电脑键鼠经 libei 捕获）。
-- Wi-Fi 直连链路。
+- Wi-Fi 直连链路：第一版已实现（路线 A），见 [Wi-Fi 直连](wifi-direct.md)。
 
 ## 参考项目与许可证
 

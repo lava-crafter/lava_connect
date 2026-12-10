@@ -1,6 +1,6 @@
 # Wi-Fi 直连链路（计划：Android ↔ Linux，供扩展屏和以后的文件传输使用）
 
-**状态：计划，尚未实现。** 2026-12-10 起草。
+**状态：步骤 1–4（路线 A）已实现，尚未真机验收（步骤 0 待做）。** 2026-12-10 起草并实现。
 
 目标：两台已配对设备之间不经过路由器直接通 Wi-Fi。用于：
 
@@ -20,9 +20,9 @@ Rust core 不碰无线电：Android 只能用 Java 的 `WifiP2pManager`，Linux 
 
 | 层 | 负责 |
 |---|---|
-| core（新 `crates/core/src/link.rs`） | 何时升级、谁建组谁加入、协商消息、超时 / 重试 / 失败记忆、用直连地址拨号并替换旧连接、断链回落、向 UI 报告链路状态 |
-| Android（新 `android/.../link/`） | 权限、建组 / 加入、监听组状态、前台服务生命周期内持有组、空闲拆除 |
-| Linux（新 `linux/app/src/link/`） | 通过 NetworkManager 加入或建立直连、监听设备状态、拆除；不需要 root |
+| core（`crates/core/src/runtime/link.rs`，`runtime` 的子模块，直接操作会话表） | 何时升级、谁建组谁加入、协商消息、超时 / 重试 / 失败记忆、用直连地址拨号并替换旧连接、断链回落、向 UI 报告链路状态 |
+| Android（`android/.../link/WifiDirectLink.kt`） | 权限、建组 / 加入、监听组状态、前台服务生命周期内持有组、空闲拆除 |
+| Linux（`linux/app/src/link.rs`） | 通过 NetworkManager 加入或建立直连、监听设备状态、拆除；不需要 root |
 
 ## 几个开源项目怎么做的
 
@@ -54,10 +54,12 @@ NM 暴露 `org.freedesktop.NetworkManager.Device.WifiP2P`（`StartFind`、`StopF
 ```text
 已有 LAN 连接（已信任、双方 Ready）
   → core 按策略决定升级（例如平板点「作为扩展屏连接」时）
-  → 平板 core: LinkRequested{role=go} → Android 建组 → LinkPrepared{ssid, passphrase, 频率, p2p 地址}
-  → 控制流 LinkOffer{link_id, token, route=A|B, 参数}
-  → Linux core: LinkJoin → NM 加入 → LinkUp{本端地址}
-  → Linux core 用平板的组地址（Android GO 固定 192.168.49.1）拨号，Hello 带 link_token
+  → 发起方 core 生成 SSID / 密码 → 控制流 LinkPropose{link_id, ssid, passphrase, 谁建组}
+  → 对方检查授权后回 LinkAccept
+  → 平板 core: LinkRequested{role=host} → Android 按给定 SSID / 密码建组 → LinkPrepared{组地址, 频率}
+  → 控制流 LinkHostReady{link_id, 地址, 端口, 频率, token}
+  → Linux core: LinkRequested{role=join} → NM 加入 → LinkJoined
+  → Linux core 用平板的组地址（Android GO 通常为 192.168.49.1）拨号，Hello 带 link_token
   → 两端核对 token：新连接替换旧连接（close_soon），Device.link = "wifi_direct"
   → 之后才发 DisplayRequest；扩展屏直接跑在直连上
 失败（任一步超时 20 s）：LinkClose，保持 LAN，记录失败，该设备 10 分钟内不再自动尝试
@@ -65,7 +67,8 @@ NM 暴露 `org.freedesktop.NetworkManager.Device.WifiP2P`（`StartFind`、`StopF
 
 - **先升级再开扩展屏**：会话挂在连接上，替换连接会结束扩展屏。顺序放在开始前就不会打断画面；运行中升级时扩展屏按现有逻辑从关键帧重新开始。
 - **直连断开**：平台报告 `LinkDown`（或 QUIC 超时）→ core 立即关闭该连接 → 现有重连逻辑按 mDNS / 保存的地址回到 LAN。
-- **空闲拆除**：没有扩展屏和传输后 2 分钟拆组，省电，也让 Linux 网卡回到原来的网络。
+- **空闲拆除**：因扩展屏自动建立的链路，扩展屏结束 2 分钟后拆除，省电，也让 Linux 网卡回到原来的网络；手动「直接连接」的链路保持到手动断开。
+- 自动尝试失败后 10 分钟内扩展屏直接走 LAN；手动尝试失败则提示原因。
 
 ## 没有 LAN 时（第二阶段）
 
@@ -78,12 +81,16 @@ NM 暴露 `org.freedesktop.NetworkManager.Device.WifiP2P`（`StartFind`、`StopF
 
 ## 协议（v1 additive）
 
-- 能力 `WIFI_DIRECT = 7`（5、6 已留给键鼠控制）。只放在 **Hello** 的新字段 `link_routes`（支持 A / B、Android 版本是否支持 Builder），
-  不放进 `Ready.allowed`：旧版 core 收到未知的 `Ready.allowed` 值会断开（见 `runtime.rs` 的 `Body::Ready` 分支），而 Hello 的新字段会被旧版忽略。
+- 能力 `WIFI_DIRECT = 7`（5、6 已留给键鼠控制），每设备授权、默认关闭。Hello 的 `capabilities` 含 7 表示支持，
+  新字段 `link_roles` 说明能建组（`LINK_HOST`）还是能加入（`LINK_JOIN`）；两端都能建组时 id 较小的一方建组。
+  与扩展屏一样，`Ready.allowed` 只对 Hello 里公布了 7 的设备发送 7：旧版 core 收到未知值会断开（`runtime.rs` 的 `Body::Ready` 分支，新版已放宽到 1–4 和 7）。
+  链路消息同理只发给公布了 7 的设备（旧版收到未知消息体会断开）。
 - 控制流新增：
-  - `LinkOffer{link_id, token, route, ssid, passphrase, frequency_mhz, go_address, p2p_device_address}`
-  - `LinkAccept{link_id}`、`LinkClose{link_id, reason}`
-- `Hello` 新增可选 `link_token`：在直连上拨出的连接携带它。
+  - `LinkPropose{link_id, ssid, passphrase, proposer_hosts}`：发起方生成凭据并指明谁建组。
+  - `LinkAccept{link_id}`；对方不允许、角色不一致或已有链路时回 `LinkClose` 拒绝，不断开连接。
+  - `LinkHostReady{link_id, address, port, frequency_mhz, token}`：组已建好，加入方据此加入并拨号。
+  - `LinkClose{link_id, reason}`：任一方结束或放弃。
+- `Hello` 新增可选 `link_token`（32 位十六进制）：在直连上拨出的连接携带它。
 - **重复连接合并规则修改**（`runtime.rs` `network_event` 的 `Session` 分支）：现在按「较小 id 发起的连接」保留。
   新规则：携带当前有效 `link_token` 的连接优先，其余情况不变。两端看到的是同一个 token，所以仍能收敛到同一条连接。
   token 一次性，用过或 `LinkClose` 后作废，防止旧 token 抢占。
@@ -91,17 +98,20 @@ NM 暴露 `org.freedesktop.NetworkManager.Device.WifiP2P`（`StartFind`、`StopF
 
 ## core 与平台层的接口
 
-与扩展屏一样走 `Command` / `CoreEvent`，链路事件同样不会因事件队列满而丢失。
+与扩展屏一样走 `Command` / `CoreEvent`，链路事件同样不会因事件队列满而丢失。平台能力在启动时通过 `CoreConfig.wifi_direct`（`LinkSupport{host, join}`）告诉 core。
 
 | 方向 | 名称 | 内容 |
 |---|---|---|
-| core → 平台 | `LinkRequested` | `link_id`、角色（`go` / `client`）、路线、参数（加入方带 SSID、密码、频率、对端 P2P 地址） |
-| core → 平台 | `LinkRelease` | `link_id`：拆组或断开 |
-| 平台 → core | `LinkPrepared` | GO 建好后的 SSID、密码、频率、本机 P2P 地址、组地址 |
-| 平台 → core | `LinkUp` | 本端在直连接口上的地址、接口名、频率 |
-| 平台 → core | `LinkDown` / `LinkFailed` | 原因（权限、不支持、超时、被系统拆除…） |
+| core → 平台 | `LinkRequested` | `link_id`、角色（`host` / `join`）、SSID、密码、频率（加入方为建组方报告的频率） |
+| core → 平台 | `LinkReleased` | `link_id`、原因：拆组或离开；每个 `LinkRequested` 恰好对应一个 |
+| 平台 → core | `LinkPrepared` | 建组方：组已建好，本机在组内的地址和频率 |
+| 平台 → core | `LinkJoined` | 加入方：已在组内，core 开始拨号 |
+| 平台 → core | `LinkFailed` | 原因（权限、不支持、找不到网络、组消失…）；建好后断开也用它 |
+| 应用 → core | `StartLink` / `StopLink` | 用户手动开始（保持到手动结束）或结束 |
 
-`Device` 增加：`link`（`lan` / `manual` / `wifi_direct`）、`direct_state`（`idle` / `preparing` / `joining` / `up` / `failed`）、`direct_frequency_mhz`。
+`Device` 增加：`link`（`lan` / `wifi_direct`）、`direct_supported` / `direct_enabled` / `direct_ready`（与扩展屏的三个字段同义）、`direct_state`（`idle` / `connecting` / `up`）、`direct_frequency_mhz`。
+
+mDNS 解析结果中出现在链路上见过的对端地址会被过滤，链路结束后不会去拨一个已失效的组地址。
 
 ## Android 实现
 
@@ -119,7 +129,8 @@ NM 暴露 `org.freedesktop.NetworkManager.Device.WifiP2P`（`StartFind`、`StopF
 - 路线 A：`AddAndActivateConnection2`，`802-11-wireless.ssid`、`wifi-sec.psk`、`connection.autoconnect=false`、
   `ipv4.never-default=true`、`ipv4.ignore-auto-dns=true`、`ipv6.method=link-local`，标志 `volatile` / in-memory：
   **不改变本机默认路由和 DNS**，也不在用户的已保存网络里留下记录。用完 `DeactivateConnection`。
-- 网卡正被用户的 Wi-Fi 使用时，路线 A 会断掉它：界面先提示，或自动改走路线 B；台式机走网线时不受影响。
+- 网卡正连着别的 Wi-Fi 时，路线 A 会断掉它，所以第一版直接报告失败（扩展屏回落 LAN），以后由路线 B 解决；台式机走网线时不受影响。
+- 关闭省电（`802-11-wireless.powersave = 2`），`ipv4.may-fail = false`（core 拨的是组主的 IPv4 地址）。
 - 路线 B：`StartFind` 找到平板的 P2P 地址后激活 `wifi-p2p` 连接（同样 `never-default`），NM 在 `p2p-wlo1-0` 上做 DHCP。
 - 能力检测：有 `wifi` 设备才公布路线 A，有 `wifi-p2p` 设备才公布路线 B。
 
@@ -138,18 +149,18 @@ NM 暴露 `org.freedesktop.NetworkManager.Device.WifiP2P`（`StartFind`、`StopF
 
 ## 实施步骤
 
-- [ ] **0. 真机验证（不写产品代码）**：平板 + 本机 AX201。
+- [ ] **0. 真机验证**：平板 + 本机 AX201。代码已按路线 A 写好，验证可直接用应用（两端打开「Wi-Fi 直连」后点「直接连接」）。
   - 路线 A：平板用调试页建 Builder 组，Linux `nmcli` 加入；量 `iperf3` 吞吐、`ping` 抖动，跑扩展屏对比 LAN。
   - 路线 B：两端同时发起，确认平板不弹窗、谁当 GO、地址怎么分配。
   - 平板锁屏 / 应用切后台 / 前台服务被杀时组是否保持；平板 STA 与 GO 是否同频。
   - 结论写回本文；路线 A 不通则整个计划需重新评估。
-- [ ] **1. core**：`link.rs` 状态机、协议消息、Hello 字段、合并规则、超时 / 失败记忆、`Device` 字段；loopback 测试用假平台（`LinkUp` 给 127.0.0.x）。
-- [ ] **2. Android**：权限、建组 / 加入、广播监听、频道选择、JNI 事件 / 命令。
-- [ ] **3. Linux**：NM 路线 A、能力检测、与 core 对接。
-- [ ] **4. 策略和界面**：扩展屏开始前升级、空闲拆除、两端设置项、链路显示。
+- [x] **1. core**：状态机、协议消息、Hello 字段、合并规则、超时 / 失败记忆、`Device` 字段；`crates/core/tests/link.rs` 在 loopback 上由测试扮演两端平台（组地址 127.0.0.1）。
+- [x] **2. Android**：权限、建组 / 加入、广播监听、频道选择、JNI 事件 / 命令。
+- [x] **3. Linux**：NM 路线 A、能力检测、与 core 对接。
+- [x] **4. 策略和界面**：扩展屏开始前升级、空闲拆除、两端开关和「直接连接 / 断开直连」按钮、链路状态显示。
 - [ ] **5. 路线 B**（笔记本保留 Wi-Fi）。
 - [ ] **6. 无 LAN 启动**：`link_secret`、派生 SSID、离线扫描加入。
-- [ ] **7. 文档**：`protocol.md`、`security.md`、`architecture.md`、`second-screen.md`、`testing.md`、`CHANGELOG.md`。
+- [x] **7. 文档**：`protocol.md`、`security.md`、`architecture.md`、`second-screen.md`、`testing.md`、`CHANGELOG.md`（步骤 5、6 完成时再补）。
 
 自动测试：旧版 peer 不被断开；token 连接替换 LAN 连接且两端收敛到同一条；过期 / 重用 token 被拒；直连断开后回落 LAN；
 同时发起升级只保留一个；失败退避；未信任 / 未授权设备不能触发升级。
