@@ -15,6 +15,7 @@ fn config(dir: &Path, name: &str, platform: &str) -> CoreConfig {
         listen_port: 0,
         storage_key: None,
         discovery: false,
+        wifi_direct: Default::default(),
     }
 }
 

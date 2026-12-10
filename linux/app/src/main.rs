@@ -897,6 +897,7 @@ fn arguments() -> Result<(CoreConfig, bool)> {
         listen_port: UiSettings::load().listen_port,
         storage_key: None,
         discovery: true,
+        wifi_direct: Default::default(),
     };
     let mut headless = false;
     let mut args = std::env::args().skip(1);

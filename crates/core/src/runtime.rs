@@ -28,6 +28,10 @@ use tokio::{
     sync::mpsc as async_mpsc,
 };
 
+mod link;
+use link::{LinkPhase, LinkSession, LinkState};
+pub use link::{LinkRole, LinkSupport, WIFI_DIRECT};
+
 const SERVICE_TYPE: &str = "_lava-connect._udp.local.";
 const MAX_PEERS: usize = 16;
 /// Wait before redialing a peer known only by its saved address, so an offline peer is not
@@ -57,6 +61,8 @@ pub struct CoreConfig {
     pub listen_port: u16,
     pub storage_key: Option<String>,
     pub discovery: bool,
+    /// What the platform can do to bring up a Wi-Fi Direct link; nothing by default.
+    pub wifi_direct: LinkSupport,
 }
 
 pub struct CoreHandle {
@@ -224,6 +230,10 @@ struct Session {
     manual_address: Option<SocketAddr>,
     /// The second-screen session with this peer, if any.
     display: Option<DisplayState>,
+    /// Link token: the one this device presented (outgoing) or the peer's Hello carried.
+    link_token: Option<String>,
+    /// This connection runs over a Wi-Fi Direct link.
+    direct: bool,
 }
 struct DisplayState {
     session_id: String,
@@ -296,6 +306,12 @@ enum NetworkEvent {
         session_id: String,
         reason: String,
     },
+    /// Dialing the host over a Wi-Fi Direct link failed.
+    LinkDialFailed {
+        id: String,
+        link_id: String,
+        error: String,
+    },
 }
 
 struct Actor {
@@ -331,9 +347,16 @@ struct Actor {
     display_owners: HashMap<String, String>,
     /// Recently ended display sessions: a stream for one of them is a race, not an attack.
     recent_displays: VecDeque<String>,
-    /// Display lifecycle events the application has not had room for yet, oldest first.
-    /// Unlike `Changed`, losing one would leave a session that nobody runs.
+    /// Display and link lifecycle events the application has not had room for yet, oldest
+    /// first. Unlike `Changed`, losing one would leave a session or a group that nobody runs.
     pending_events: VecDeque<CoreEvent>,
+    link_support: LinkSupport,
+    /// Device ID → the Wi-Fi Direct link with it, from proposal until it ends.
+    links: HashMap<String, LinkState>,
+    /// Device ID → no automatic link attempt before this time (the last one failed).
+    link_backoff: HashMap<String, Instant>,
+    /// Peer addresses seen on links; mDNS may report them too, but they are not redialed.
+    link_ips: VecDeque<IpAddr>,
 }
 
 impl Actor {
@@ -353,13 +376,20 @@ impl Actor {
         } else {
             DISPLAY_SINK
         };
+        let link_support = config.wifi_direct;
+        let mut capabilities = vec![1, 2, display_role];
+        if link_support.any() {
+            capabilities.push(WIFI_DIRECT);
+        }
         let hello = proto::DeviceInfo {
             id: id.clone(),
             name: config.device_name.clone(),
             platform: platform_number(&config.platform),
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec![1, 2, display_role],
+            capabilities,
             protocol_version: proto::PROTOCOL_VERSION,
+            link_roles: link_support.roles(),
+            link_token: String::new(),
         };
         let (network_tx, network_rx) = async_mpsc::channel(32);
         let local = endpoint.local_addr()?;
@@ -393,6 +423,10 @@ impl Actor {
             display_owners: HashMap::new(),
             recent_displays: VecDeque::new(),
             pending_events: VecDeque::new(),
+            link_support,
+            links: HashMap::new(),
+            link_backoff: HashMap::new(),
+            link_ips: VecDeque::new(),
         };
         if actor.config.discovery {
             let mdns = ServiceDaemon::new()?;
@@ -445,7 +479,7 @@ impl Actor {
                         tokio::spawn(async move {
                             let _permit = permit;
                             if let Ok(Ok(connection)) = tokio::time::timeout(Duration::from_secs(10), incoming).await
-                                && let Err(error) = serve_connection(connection, hello, None, false, None, tx).await { tracing::debug!(%error, "incoming session ended"); }
+                                && let Err(error) = serve_connection(connection, hello, None, false, None, None, tx).await { tracing::debug!(%error, "incoming session ended"); }
                         });
                     } else { incoming.refuse(); }
                 },
@@ -454,6 +488,7 @@ impl Actor {
                 _ = retry_events.tick(), if !self.pending_events.is_empty() => self.flush_events(),
             }
         }
+        self.release_links();
         for session in self.sessions.values() {
             session.close();
         }
@@ -494,6 +529,11 @@ impl Actor {
                     display_ready: false,
                     display_state: "idle".into(),
                     link: String::new(),
+                    direct_supported: false,
+                    direct_enabled: trusted.allowed.contains(&WIFI_DIRECT),
+                    direct_ready: false,
+                    direct_state: "idle".into(),
+                    direct_frequency_mhz: 0,
                 },
             );
         }
@@ -514,6 +554,11 @@ impl Actor {
                 display_ready: false,
                 display_state: "idle".into(),
                 link: String::new(),
+                direct_supported: false,
+                direct_enabled: false,
+                direct_ready: false,
+                direct_state: "idle".into(),
+                direct_frequency_mhz: 0,
             });
             device.state = if self.dialing.contains(id) {
                 "connecting"
@@ -525,6 +570,7 @@ impl Actor {
         for (id, session) in &self.sessions {
             let trusted = self.trust.devices.get(id);
             let allowed = trusted.map(|t| t.allowed.as_slice()).unwrap_or(&[1, 2]);
+            let link = self.links.get(id);
             devices.insert(
                 id.clone(),
                 Device {
@@ -552,12 +598,25 @@ impl Actor {
                     display_enabled: allowed.contains(&self.display_role),
                     display_ready: self.display_allowed(id, session),
                     display_state: match session.display.as_ref().map(|d| d.phase) {
+                        None if link.is_some_and(|l| l.display.is_some()) => "requesting",
                         None => "idle",
                         Some(DisplayPhase::Active) => "active",
                         Some(_) => "requesting",
                     }
                     .into(),
-                    link: "lan".into(),
+                    link: if session.direct { "wifi_direct" } else { "lan" }.into(),
+                    direct_supported: session.info.capabilities.contains(&WIFI_DIRECT)
+                        && self.link_role(id, session).is_some(),
+                    direct_enabled: allowed.contains(&WIFI_DIRECT),
+                    direct_ready: self.link_allowed(id, session),
+                    direct_state: match link.map(|l| l.phase) {
+                        None if session.direct => "up",
+                        None => "idle",
+                        Some(LinkPhase::Up) => "up",
+                        Some(_) => "connecting",
+                    }
+                    .into(),
+                    direct_frequency_mhz: link.map_or(0, |l| l.frequency_mhz),
                 },
             );
         }
@@ -605,6 +664,7 @@ impl Actor {
                     Some(expected.clone()),
                     true,
                     None,
+                    None,
                     tx.clone(),
                 )
                 .await
@@ -644,7 +704,16 @@ impl Actor {
                 let connection = tokio::time::timeout(Duration::from_secs(10), connecting)
                     .await
                     .context("connection timed out")??;
-                serve_connection(connection, hello, None, true, Some(address), tx.clone()).await
+                serve_connection(
+                    connection,
+                    hello,
+                    None,
+                    true,
+                    Some(address),
+                    None,
+                    tx.clone(),
+                )
+                .await
             }
             .await;
             // On success the Session event already cleared `manual_dialing`.
@@ -865,7 +934,8 @@ impl Actor {
                 enabled,
             } => {
                 ensure!(
-                    [1, 2, self.display_role].contains(&capability),
+                    [1, 2, self.display_role].contains(&capability)
+                        || (capability == WIFI_DIRECT && self.link_support.any()),
                     "unsupported capability"
                 );
                 let trusted = self
@@ -959,29 +1029,30 @@ impl Actor {
                     self.display_allowed(&device_id, session),
                     "second screen is not allowed with this device"
                 );
-                if session.display.is_some() {
+                if self.display_owners.contains_key(&device_id) {
                     self.end_display(&device_id, "replaced by a new request", true);
                 }
                 let session_id = uuid::Uuid::new_v4().to_string();
-                let session = self.sessions.get_mut(&device_id).unwrap();
-                session.send(Body::DisplayRequest(proto::DisplayRequest {
-                    session_id: session_id.clone(),
-                    width: params.width,
-                    height: params.height,
-                    density_dpi: params.density_dpi,
-                    refresh_hz: params.refresh_hz,
-                    codecs: vec![CODEC_H264.into()],
-                    max_width: params.max_width,
-                    max_height: params.max_height,
-                    max_refresh_hz: params.max_refresh_hz,
-                }))?;
-                session.display = Some(DisplayState {
-                    session_id: session_id.clone(),
-                    phase: DisplayPhase::Requested,
-                    started: Instant::now(),
-                    _task: None,
-                });
-                self.display_owners.insert(device_id, session_id);
+                self.display_owners
+                    .insert(device_id.clone(), session_id.clone());
+                // Move to a direct link first when both sides allow it: switching links later
+                // would restart the screen.
+                if let Some(link) = self
+                    .links
+                    .get_mut(&device_id)
+                    .filter(|l| l.phase != LinkPhase::Up)
+                {
+                    link.display = Some((session_id, params));
+                } else if self.link_wanted_for_display(&device_id) {
+                    if let Err(error) =
+                        self.start_link(&device_id, false, Some((session_id.clone(), params)))
+                    {
+                        tracing::debug!(%error, "Wi-Fi Direct not started");
+                        self.send_display_request(&device_id, session_id, params);
+                    }
+                } else {
+                    self.send_display_request(&device_id, session_id, params);
+                }
             }
             Command::AcceptDisplay {
                 device_id,
@@ -1002,10 +1073,55 @@ impl Actor {
             Command::StopDisplay { device_id } => {
                 self.end_display(&device_id, "stopped", true);
             }
+            Command::StartLink { device_id } => self.start_link(&device_id, true, None)?,
+            Command::StopLink { device_id } => self.end_link(&device_id, "stopped", true, false),
+            Command::LinkPrepared {
+                link_id,
+                address,
+                frequency_mhz,
+            } => self.link_prepared(&link_id, &address, frequency_mhz)?,
+            Command::LinkJoined { link_id } => self.link_joined(&link_id)?,
+            Command::LinkFailed { link_id, reason } => self.link_failed(&link_id, &reason),
         }
+        self.reconcile_links();
         self.reconcile_displays();
         self.refresh();
         Ok(())
+    }
+    /// Sink: sends a second-screen request over the current connection, unless the application
+    /// stopped it meanwhile. A request that cannot be sent ends with `DisplayStopped`.
+    fn send_display_request(&mut self, id: &str, session_id: String, params: DisplayRequestParams) {
+        if self.display_owners.get(id) != Some(&session_id) {
+            return;
+        }
+        let sent = match self.sessions.get(id) {
+            Some(session) if self.display_allowed(id, session) => session
+                .send(Body::DisplayRequest(proto::DisplayRequest {
+                    session_id: session_id.clone(),
+                    width: params.width,
+                    height: params.height,
+                    density_dpi: params.density_dpi,
+                    refresh_hz: params.refresh_hz,
+                    codecs: vec![CODEC_H264.into()],
+                    max_width: params.max_width,
+                    max_height: params.max_height,
+                    max_refresh_hz: params.max_refresh_hz,
+                }))
+                .map_err(|error| error.to_string()),
+            Some(_) => Err("second screen is not allowed with this device".into()),
+            None => Err("disconnected".into()),
+        };
+        match sent {
+            Ok(()) => {
+                self.sessions.get_mut(id).unwrap().display = Some(DisplayState {
+                    session_id,
+                    phase: DisplayPhase::Requested,
+                    started: Instant::now(),
+                    _task: None,
+                });
+            }
+            Err(reason) => self.display_stopped(id, &reason),
+        }
     }
     /// Whether a second-screen session with this connected peer is allowed by both sides.
     fn display_allowed(&self, id: &str, session: &Session) -> bool {
@@ -1025,12 +1141,12 @@ impl Actor {
             .and_then(|s| s.display.as_ref())
             .map(|d| d.session_id.as_str())
     }
-    /// Queues a display lifecycle event. It is delivered in order, retried while the
+    /// Queues a display or link lifecycle event. It is delivered in order, retried while the
     /// application's queue is full rather than dropped.
-    fn display_event(&mut self, event: CoreEvent) {
+    fn reliable_event(&mut self, event: CoreEvent) {
         if self.pending_events.len() >= MAX_PENDING_EVENTS {
             // The application has stopped reading; it will not run these sessions anyway.
-            tracing::warn!("display event dropped: application is not reading events");
+            tracing::warn!("lifecycle event dropped: application is not reading events");
             return;
         }
         self.pending_events.push_back(event);
@@ -1132,7 +1248,7 @@ impl Actor {
             .lock()
             .unwrap()
             .insert(session_id.clone(), channel);
-        self.display_event(CoreEvent::DisplayStarted {
+        self.reliable_event(CoreEvent::DisplayStarted {
             device_id,
             session_id,
             role: DisplayRole::Host,
@@ -1145,6 +1261,9 @@ impl Actor {
     }
     /// Ends the display session with a peer (if any) and tells the application.
     fn end_display(&mut self, id: &str, reason: &str, notify_peer: bool) {
+        if let Some(link) = self.links.get_mut(id) {
+            link.display = None;
+        }
         if let Some(session) = self.sessions.get_mut(id)
             && let Some(state) = session.display.take()
             && notify_peer
@@ -1163,7 +1282,7 @@ impl Actor {
             while self.recent_displays.len() > 16 {
                 self.recent_displays.pop_front();
             }
-            self.display_event(CoreEvent::DisplayStopped {
+            self.reliable_event(CoreEvent::DisplayStopped {
                 device_id: id.to_owned(),
                 session_id,
                 reason: reason.to_owned(),
@@ -1181,12 +1300,17 @@ impl Actor {
         for id in revoked {
             self.end_display(&id, "second screen is no longer allowed", true);
         }
-        let gone: Vec<String> = self
-            .display_owners
-            .iter()
-            .filter(|(id, session_id)| self.display_session(id) != Some(session_id.as_str()))
-            .map(|(id, _)| id.clone())
-            .collect();
+        let gone: Vec<String> =
+            self.display_owners
+                .iter()
+                .filter(|(id, session_id)| {
+                    self.display_session(id) != Some(session_id.as_str())
+                        && !self.links.get(*id).is_some_and(|l| {
+                            l.display.as_ref().is_some_and(|(s, _)| s == *session_id)
+                        })
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
         for id in gone {
             self.display_stopped(&id, "disconnected");
         }
@@ -1241,7 +1365,7 @@ impl Actor {
                 });
                 self.display_owners
                     .insert(id.to_owned(), request.session_id.clone());
-                self.display_event(CoreEvent::DisplayRequested {
+                self.reliable_event(CoreEvent::DisplayRequested {
                     device_id: id.to_owned(),
                     session_id: request.session_id,
                     params,
@@ -1320,13 +1444,24 @@ impl Actor {
                 if let Some(address) = manual {
                     self.manual_dialing.remove(&address);
                 }
+                let mut session = session;
+                session.direct = match self.link_session(&session) {
+                    LinkSession::Plain => false,
+                    LinkSession::Link => true,
+                    LinkSession::Stale => {
+                        session.close();
+                        return Ok(());
+                    }
+                };
                 if let Some(existing) = self.sessions.get(&id) {
                     // Both peers may dial each other (e.g. both saved the other's address).
                     // Both sides keep the connection opened by the lower device ID, so they
                     // converge on the same one. The rule must not depend on local state such
                     // as trust, which the two sides can see differently (one side forgot the
                     // other): each would then close a different connection and drop both.
-                    // Never replace an active pairing.
+                    // Never replace an active pairing. The connection a Wi-Fi Direct link was
+                    // brought up for replaces any other, and nothing replaces it; both sides
+                    // recognise it by the same token.
                     let preferred = self.id.as_str().min(id.as_str());
                     let initiator = |s: &Session| {
                         if s.outgoing {
@@ -1335,9 +1470,11 @@ impl Actor {
                             id.as_str()
                         }
                     };
-                    let replace = !existing.pairing
-                        && initiator(&session) == preferred
-                        && initiator(existing) != preferred;
+                    let replace = session.direct
+                        || (!existing.pairing
+                            && !existing.direct
+                            && initiator(&session) == preferred
+                            && initiator(existing) != preferred);
                     if !replace {
                         session.close_soon();
                         // The user entered the address of a device that is already connected:
@@ -1357,7 +1494,12 @@ impl Actor {
                         return Ok(());
                     }
                     if let Some(old) = self.sessions.remove(&id) {
-                        old.close();
+                        if session.direct {
+                            // The peer may still be switching; let it see the new one first.
+                            Box::new(old).close_soon();
+                        } else {
+                            old.close();
+                        }
                     }
                 } else if self.sessions.len() >= MAX_PEERS {
                     session.close();
@@ -1369,7 +1511,11 @@ impl Actor {
                     }
                     session.send(Body::Ready(ready_for(&self.trust, &id, &session.info)))?;
                 }
+                let direct = session.direct;
                 self.sessions.insert(id.clone(), *session);
+                if direct {
+                    self.link_up(&id);
+                }
                 self.retry_after.remove(&id);
                 if self.pending_pair.remove(&id) || (manual.is_some() && !trusted) {
                     self.begin_pair(&id)?;
@@ -1392,6 +1538,35 @@ impl Actor {
                     bail!("display message from an unpaired device");
                 }
                 let result = self.display_wire(&id, message.body.unwrap());
+                if result.is_err()
+                    && let Some(session) = self.sessions.get(&id)
+                {
+                    session.close();
+                }
+                result?;
+            }
+            NetworkEvent::Wire {
+                id,
+                serial,
+                message,
+            } if matches!(
+                message.body,
+                Some(
+                    Body::LinkPropose(_)
+                        | Body::LinkAccept(_)
+                        | Body::LinkHostReady(_)
+                        | Body::LinkClose(_)
+                )
+            ) =>
+            {
+                let Some(session) = self.sessions.get(&id).filter(|s| s.serial == serial) else {
+                    return Ok(());
+                };
+                if session.pairing || !self.trust.devices.contains_key(&id) {
+                    session.close();
+                    bail!("link message from an unpaired device");
+                }
+                let result = self.link_wire(&id, message.body.unwrap());
                 if result.is_err()
                     && let Some(session) = self.sessions.get(&id)
                 {
@@ -1428,8 +1603,11 @@ impl Actor {
                         }
                         Body::Ready(ready) => {
                             ensure!(
-                                ready.allowed.len() <= 4
-                                    && ready.allowed.iter().all(|c| (1..=4).contains(c)),
+                                ready.allowed.len() <= 8
+                                    && ready
+                                        .allowed
+                                        .iter()
+                                        .all(|c| (1..=4).contains(c) || *c == WIFI_DIRECT),
                                 "invalid permissions"
                             );
                             ensure!(
@@ -1516,6 +1694,10 @@ impl Actor {
                         Body::DisplayRequest(_) | Body::DisplayStop(_) => {
                             unreachable!("routed to display_wire")
                         }
+                        Body::LinkPropose(_)
+                        | Body::LinkAccept(_)
+                        | Body::LinkHostReady(_)
+                        | Body::LinkClose(_) => unreachable!("routed to link_wire"),
                     }
                     Ok(())
                 })();
@@ -1557,7 +1739,22 @@ impl Actor {
                     self.end_display(&id, &reason, true);
                 }
             }
+            NetworkEvent::LinkDialFailed { id, link_id, error } => {
+                if self
+                    .links
+                    .get(&id)
+                    .is_some_and(|l| l.link_id == link_id && l.phase == LinkPhase::Connecting)
+                {
+                    self.end_link(
+                        &id,
+                        &format!("cannot connect over the link: {error}"),
+                        true,
+                        true,
+                    );
+                }
+            }
         }
+        self.reconcile_links();
         self.reconcile_displays();
         self.refresh();
         Ok(())
@@ -1641,7 +1838,7 @@ impl Actor {
             .lock()
             .unwrap()
             .insert(session_id.clone(), channel);
-        self.display_event(CoreEvent::DisplayStarted {
+        self.reliable_event(CoreEvent::DisplayStarted {
             device_id: id,
             session_id,
             role: DisplayRole::Sink,
@@ -1698,6 +1895,8 @@ impl Actor {
                                 Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope)))
                             }));
                         }
+                        // An address on a Wi-Fi Direct link stops working when the link ends.
+                        addresses.retain(|a| !self.link_ips.contains(&a.ip().to_canonical()));
                         if addresses.is_empty() {
                             continue;
                         }
@@ -1754,6 +1953,7 @@ impl Actor {
         for id in stalled {
             self.end_display(&id, "second screen setup timed out", true);
         }
+        self.reconcile_links();
         self.reconcile_displays();
         let now = Instant::now();
         let reconnect: Vec<_> = self
@@ -1790,8 +1990,8 @@ impl Actor {
     }
 }
 
-/// `peer` is the peer's Hello: second-screen grants are only sent to peers that announced the
-/// matching role, because v0.1 peers reject unknown values in `Ready.allowed`.
+/// `peer` is the peer's Hello: second-screen and Wi-Fi Direct grants are only sent to peers that
+/// announced the matching capability, because v0.1 peers reject unknown values in `Ready.allowed`.
 fn ready_for(trust: &TrustStore, id: &str, peer: &proto::DeviceInfo) -> proto::Ready {
     proto::Ready {
         allowed: trust.devices[id]
@@ -1801,6 +2001,7 @@ fn ready_for(trust: &TrustStore, id: &str, peer: &proto::DeviceInfo) -> proto::R
             .filter(|c| match *c {
                 DISPLAY_HOST => peer.capabilities.contains(&DISPLAY_SINK),
                 DISPLAY_SINK => peer.capabilities.contains(&DISPLAY_HOST),
+                WIFI_DIRECT => peer.capabilities.contains(&WIFI_DIRECT),
                 _ => true,
             })
             .collect(),
@@ -2017,6 +2218,7 @@ async fn serve_connection(
     expected: Option<String>,
     outgoing: bool,
     manual_address: Option<SocketAddr>,
+    link_token: Option<String>,
     tx: async_mpsc::Sender<NetworkEvent>,
 ) -> Result<()> {
     let handshake = async {
@@ -2059,7 +2261,9 @@ async fn serve_connection(
             info.name.len() <= 128
                 && !info.name.trim().is_empty()
                 && info.version.len() <= 32
-                && info.capabilities.len() <= 32,
+                && info.capabilities.len() <= 32
+                && info.link_roles.len() <= 4
+                && (info.link_token.is_empty() || link::valid_token(&info.link_token)),
             "invalid device hello"
         );
         let code = security::pairing_code(&connection, &hello.id, &id)?;
@@ -2078,6 +2282,11 @@ async fn serve_connection(
         }
     };
     let serial = uuid::Uuid::new_v4();
+    let link_token = if outgoing {
+        link_token
+    } else {
+        Some(info.link_token.clone()).filter(|t| !t.is_empty())
+    };
     let (sender, mut messages) = async_mpsc::channel(4);
     tx.send(NetworkEvent::Session(Box::new(Session {
         id: id.clone(),
@@ -2097,6 +2306,8 @@ async fn serve_connection(
         outgoing,
         manual_address,
         display: None,
+        link_token,
+        direct: false,
     })))
     .await?;
     // Clipboard and pings must not wait behind video on the display stream.
@@ -2205,6 +2416,7 @@ mod tests {
             listen_port: 0,
             storage_key: None,
             discovery: false,
+            wifi_direct: Default::default(),
         };
         let (events, _rx) = mpsc::sync_channel(8);
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -2249,6 +2461,7 @@ mod tests {
             listen_port: 0,
             storage_key: None,
             discovery: false,
+            wifi_direct: Default::default(),
         })
         .unwrap();
         let identity = Identity::load(&dir.path().join("attacker"), None).unwrap();
@@ -2271,6 +2484,7 @@ mod tests {
                 version: "0.1.0".into(),
                 capabilities: vec![1, 2],
                 protocol_version: 1,
+                ..Default::default()
             };
             write_frame(
                 &mut send,
@@ -2324,7 +2538,7 @@ mod tests {
         });
     }
     #[test]
-    fn display_grants_are_only_sent_to_peers_that_announced_the_role() {
+    fn grants_are_only_sent_to_peers_that_announced_the_capability() {
         let mut trust = TrustStore::default();
         trust.devices.insert(
             "peer".into(),
@@ -2348,6 +2562,20 @@ mod tests {
             ready_for(&trust, "peer", &peer(vec![1, 2, DISPLAY_SINK])).allowed,
             vec![1, 2, DISPLAY_HOST]
         );
+        trust
+            .devices
+            .get_mut("peer")
+            .unwrap()
+            .allowed
+            .push(WIFI_DIRECT);
+        assert_eq!(
+            ready_for(&trust, "peer", &peer(vec![1, 2, DISPLAY_SINK])).allowed,
+            vec![1, 2, DISPLAY_HOST]
+        );
+        assert_eq!(
+            ready_for(&trust, "peer", &peer(vec![1, 2, WIFI_DIRECT])).allowed,
+            vec![1, 2, WIFI_DIRECT]
+        );
     }
     #[test]
     fn untrusted_peer_cannot_open_a_display_stream() {
@@ -2359,6 +2587,7 @@ mod tests {
             listen_port: 0,
             storage_key: None,
             discovery: false,
+            wifi_direct: Default::default(),
         })
         .unwrap();
         let identity = Identity::load(&dir.path().join("attacker"), None).unwrap();
@@ -2380,6 +2609,7 @@ mod tests {
                 version: "0.1.0".into(),
                 capabilities: vec![1, 2, DISPLAY_HOST],
                 protocol_version: 1,
+                ..Default::default()
             };
             write_frame(
                 &mut send,
@@ -2435,6 +2665,7 @@ mod tests {
             listen_port: 0,
             storage_key: None,
             discovery: false,
+            wifi_direct: Default::default(),
         })
         .unwrap();
         let identity = Identity::load(&dir.path().join("peer"), None).unwrap();
@@ -2456,6 +2687,7 @@ mod tests {
                 version: "0.1.0".into(),
                 capabilities: vec![1, 2, DISPLAY_HOST],
                 protocol_version: 1,
+                ..Default::default()
             };
             write_frame(
                 &mut send,
@@ -2510,6 +2742,7 @@ mod tests {
             listen_port: 0,
             storage_key: None,
             discovery: false,
+            wifi_direct: Default::default(),
         })
         .unwrap();
         let identity = Identity::load(&dir.path().join("peer"), None).unwrap();

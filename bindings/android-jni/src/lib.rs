@@ -9,7 +9,7 @@ use jni::{
 };
 use lava_core::{
     Command, CoreConfig, CoreEvent, CoreHandle, DisplayChannel, DisplayRole, InputEvent, InputKind,
-    RecvError,
+    LinkRole, RecvError,
 };
 use std::{
     collections::HashMap,
@@ -148,6 +148,19 @@ enum AndroidEvent {
         session_id: String,
         reason: String,
     },
+    LinkRequested {
+        device_id: String,
+        link_id: String,
+        role: LinkRole,
+        ssid: String,
+        passphrase: String,
+        frequency_mhz: u32,
+    },
+    LinkReleased {
+        device_id: String,
+        link_id: String,
+        reason: String,
+    },
 }
 
 #[unsafe(no_mangle)]
@@ -178,6 +191,7 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_create
                     .map_err(|_| anyhow::anyhow!("listen port must be 0–65535"))?,
                 storage_key: Some(string(env, key)?),
                 discovery: true,
+                wifi_direct: Default::default(),
             };
             let core = CoreHandle::start(config)?;
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -321,6 +335,30 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_events
                         } => AndroidEvent::DisplayStopped {
                             device_id,
                             session_id,
+                            reason,
+                        },
+                        CoreEvent::LinkRequested {
+                            device_id,
+                            link_id,
+                            role,
+                            ssid,
+                            passphrase,
+                            frequency_mhz,
+                        } => AndroidEvent::LinkRequested {
+                            device_id,
+                            link_id,
+                            role,
+                            ssid,
+                            passphrase,
+                            frequency_mhz,
+                        },
+                        CoreEvent::LinkReleased {
+                            device_id,
+                            link_id,
+                            reason,
+                        } => AndroidEvent::LinkReleased {
+                            device_id,
+                            link_id,
                             reason,
                         },
                         CoreEvent::ClipboardReceived {

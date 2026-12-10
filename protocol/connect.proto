@@ -14,6 +14,17 @@ enum Capability {
   DISPLAY_HOST = 3;
   // This device can show a peer's virtual display and send input back.
   DISPLAY_SINK = 4;
+  // 5 and 6 are planned for keyboard and mouse control (docs/remote-input.md).
+  // This device can bring up a Wi-Fi Direct link (docs/wifi-direct.md).
+  WIFI_DIRECT = 7;
+}
+// What this device can do to bring up a Wi-Fi Direct link.
+enum LinkRole {
+  LINK_ROLE_UNKNOWN = 0;
+  // Create a group (be its owner) with a given network name and passphrase.
+  LINK_HOST = 1;
+  // Join a group given its network name and passphrase.
+  LINK_JOIN = 2;
 }
 message DeviceInfo {
   string id = 1; // SHA-256 of the DER identity certificate
@@ -22,6 +33,9 @@ message DeviceInfo {
   string version = 4;
   repeated Capability capabilities = 5;
   uint32 protocol_version = 6;
+  repeated LinkRole link_roles = 7;
+  // Set on a connection dialed over a Wi-Fi Direct link: the token from LinkHostReady.
+  string link_token = 8;
 }
 message PairRequest {}
 message PairConfirm {}
@@ -61,6 +75,30 @@ message DisplayStop {
   string session_id = 1;
   string reason = 2;
 }
+// Ask the peer to bring up a Wi-Fi Direct link. The proposer picks the credentials; they only
+// protect the radio link, identity still comes from the TLS certificate.
+message LinkPropose {
+  string link_id = 1;    // UUID chosen by the proposer
+  string ssid = 2;       // DIRECT-xy-...
+  string passphrase = 3; // 8-63 printable ASCII
+  bool proposer_hosts = 4;
+}
+message LinkAccept {
+  string link_id = 1;
+}
+// Host -> joiner: the group is up; join it and dial `address`:`port` with `token` in Hello.
+message LinkHostReady {
+  string link_id = 1;
+  string address = 2;
+  uint32 port = 3;
+  uint32 frequency_mhz = 4;
+  string token = 5;
+}
+// Either direction: refuse, abandon or end the link.
+message LinkClose {
+  string link_id = 1;
+  string reason = 2;
+}
 message Envelope {
   // 9 was DisplayAccept in development builds; the accept now travels in DisplayOpen.
   reserved 9;
@@ -74,6 +112,10 @@ message Envelope {
     Ping ping = 7;
     DisplayRequest display_request = 8;
     DisplayStop display_stop = 10;
+    LinkPropose link_propose = 11;
+    LinkAccept link_accept = 12;
+    LinkHostReady link_host_ready = 13;
+    LinkClose link_close = 14;
   }
 }
 

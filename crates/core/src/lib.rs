@@ -8,7 +8,7 @@ pub use display::{
     CODEC_H264, DISPLAY_HOST, DISPLAY_SINK, DisplayChannel, DisplayRequestParams, DisplayRole,
     Feedback, InputEvent, InputKind, RecvError, SendError, VideoFrame,
 };
-pub use runtime::{CoreConfig, CoreHandle};
+pub use runtime::{CoreConfig, CoreHandle, LinkRole, LinkSupport, WIFI_DIRECT};
 
 pub const DEFAULT_GROUP_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// UDP port the apps listen on unless the user picks another one. `0` means a random port.
@@ -47,10 +47,24 @@ pub struct Device {
     /// `idle`, `requesting` or `active`.
     #[serde(default)]
     pub display_state: String,
-    /// How the peer is reached while connected (`lan`), empty otherwise. Leaves room for
-    /// other links such as Wi-Fi Direct.
+    /// How the peer is reached while connected (`lan` or `wifi_direct`), empty otherwise.
     #[serde(default)]
     pub link: String,
+    /// Both devices can bring up a Wi-Fi Direct link together (known while connected).
+    #[serde(default)]
+    pub direct_supported: bool,
+    /// The local user allows Wi-Fi Direct with this peer.
+    #[serde(default)]
+    pub direct_enabled: bool,
+    /// Both sides allow it and the peer is connected: a link can be brought up now.
+    #[serde(default)]
+    pub direct_ready: bool,
+    /// `idle`, `connecting` or `up`.
+    #[serde(default)]
+    pub direct_state: String,
+    /// Radio frequency of the link while it is up, 0 if unknown.
+    #[serde(default)]
+    pub direct_frequency_mhz: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -103,6 +117,24 @@ pub enum CoreEvent {
     DisplayStopped {
         device_id: String,
         session_id: String,
+        reason: String,
+    },
+    /// Bring up this side of a Wi-Fi Direct link. Host: create a group with this network name
+    /// and passphrase, then send `LinkPrepared`. Joiner: join it (on `frequency_mhz` if not 0),
+    /// then send `LinkJoined`. Either side sends `LinkFailed` if it cannot.
+    LinkRequested {
+        device_id: String,
+        link_id: String,
+        role: LinkRole,
+        ssid: String,
+        passphrase: String,
+        frequency_mhz: u32,
+    },
+    /// Remove the group (host) or leave it (joiner). Sent once per `LinkRequested`, also when
+    /// the link failed before the platform finished.
+    LinkReleased {
+        device_id: String,
+        link_id: String,
         reason: String,
     },
 }
@@ -188,6 +220,31 @@ pub enum Command {
     /// Either side: end the second-screen session with this peer.
     StopDisplay {
         device_id: String,
+    },
+    /// Move the connection with this peer to a Wi-Fi Direct link and keep it until
+    /// `StopLink`. A second-screen request starts one on its own when both sides allow it.
+    StartLink {
+        device_id: String,
+    },
+    /// End the Wi-Fi Direct link with this peer; the connection returns to the LAN.
+    StopLink {
+        device_id: String,
+    },
+    /// Host platform: the group of `LinkRequested` is up; the peer can reach this device at
+    /// `address` (e.g. the group owner address `192.168.49.1`).
+    LinkPrepared {
+        link_id: String,
+        address: String,
+        frequency_mhz: u32,
+    },
+    /// Joining platform: this device is in the group.
+    LinkJoined {
+        link_id: String,
+    },
+    /// Platform: the link could not be brought up, or it went down.
+    LinkFailed {
+        link_id: String,
+        reason: String,
     },
 }
 

@@ -15,6 +15,7 @@ fn config(dir: &Path, name: &str) -> CoreConfig {
         listen_port: 0,
         storage_key: None,
         discovery: false,
+        wifi_direct: Default::default(),
     }
 }
 fn test_directory() -> tempfile::TempDir {
