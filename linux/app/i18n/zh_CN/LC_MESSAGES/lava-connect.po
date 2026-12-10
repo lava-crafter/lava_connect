@@ -359,3 +359,27 @@ msgstr "允许该设备扩展此桌面并通过触摸操作"
 
 msgid "Stop second screen"
 msgstr "停止扩展屏"
+
+msgid "Wi-Fi Direct"
+msgstr "Wi-Fi 直连"
+
+msgid "Connected over Wi-Fi Direct ({} MHz)"
+msgstr "已通过 Wi-Fi 直连（{} MHz）"
+
+msgid "Connected over Wi-Fi Direct"
+msgstr "已通过 Wi-Fi 直连"
+
+msgid "Setting up Wi-Fi Direct…"
+msgstr "正在建立 Wi-Fi 直连…"
+
+msgid "Turn on Wi-Fi Direct on both devices"
+msgstr "需要在两台设备上都打开「Wi-Fi 直连」"
+
+msgid "Join the device's own network instead of going through the router; the second screen switches to it before starting"
+msgstr "加入该设备自己的网络，不经过路由器；扩展屏开始前会先切换到直连"
+
+msgid "Connect directly"
+msgstr "直接连接"
+
+msgid "End Wi-Fi Direct"
+msgstr "断开直连"

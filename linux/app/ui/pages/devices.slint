@@ -251,6 +251,32 @@ component DeviceDetail inherits ScrollView {
                     clicked => { App.stop-display(root.device.id); }
                 }
             }
+            if root.device.direct-supported || root.device.direct-enabled: ListRow {
+                icon: Icons.link;
+                title: @tr("Wi-Fi Direct");
+                description: root.device.direct-state == "up" && root.device.direct-frequency > 0
+                    ? @tr("Connected over Wi-Fi Direct ({} MHz)", root.device.direct-frequency)
+                    : root.device.direct-state == "up"
+                    ? @tr("Connected over Wi-Fi Direct")
+                    : root.device.direct-state == "connecting"
+                    ? @tr("Setting up Wi-Fi Direct…")
+                    : root.device.direct-enabled && !root.device.direct-ready && root.device.state == "connected"
+                    ? @tr("Turn on Wi-Fi Direct on both devices")
+                    : @tr("Join the device's own network instead of going through the router; the second screen switches to it before starting");
+                Switch {
+                    checked: root.device.direct-enabled;
+                    y: (parent.height - self.height) / 2;
+                    toggled(on) => { App.capability(root.device.id, 7, on); }
+                }
+            }
+            if root.device.direct-ready: HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: root.device.direct-state == "idle" ? @tr("Connect directly") : @tr("End Wi-Fi Direct");
+                    kind: ButtonKind.outlined;
+                    clicked => { App.link(root.device.id, root.device.direct-state == "idle"); }
+                }
+            }
             HDivider { }
             HorizontalLayout {
                 padding-top: Theme.space-md;
