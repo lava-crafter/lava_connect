@@ -53,9 +53,16 @@ data class DeviceInfo(
     val directEnabled: Boolean = false,
     /** Both sides allow Wi-Fi Direct and the peer is connected. */
     val directReady: Boolean = false,
-    /** `idle`, `connecting` or `up`. */
+    /** `idle`, `connecting`, `standby` (up, but the LAN is in use) or `up`. */
     val directState: String = "idle",
     val directFrequencyMhz: Int = 0,
+    /** Use Wi-Fi Direct for the second screen without measuring the LAN first. */
+    val preferDirect: Boolean = false,
+    /** Why the connection uses its path (core `LinkReason`), empty if not chosen yet. */
+    val linkReason: String = "",
+    /** Last measured rates in kbit/s, 0 if not measured. */
+    val lanKbps: Int = 0,
+    val directKbps: Int = 0,
 )
 
 data class ClipboardGroup(
@@ -269,6 +276,10 @@ class ConnectService : Service() {
                                     d.optBoolean("direct_ready"),
                                     d.optString("direct_state", "idle"),
                                     d.optInt("direct_frequency_mhz"),
+                                    d.optBoolean("prefer_direct"),
+                                    d.optString("link_reason"),
+                                    d.optInt("lan_kbps"),
+                                    d.optInt("direct_kbps"),
                                 )
                             }
                         }

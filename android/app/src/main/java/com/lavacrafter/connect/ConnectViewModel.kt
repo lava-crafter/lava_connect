@@ -64,6 +64,19 @@ class ConnectViewModel(
         repository.command(obj)
     }.onFailure { _state.value = _state.value.copy(error = it.message) }
 
+    fun setPreferDirect(
+        id: String,
+        enabled: Boolean,
+    ) = runCatching {
+        repository.command(
+            org.json
+                .JSONObject()
+                .put("type", "set_prefer_direct")
+                .put("device_id", id)
+                .put("enabled", enabled),
+        )
+    }.onFailure { _state.value = _state.value.copy(error = it.message) }
+
     private fun groupCommand(
         type: String,
         fields: Map<String, String>,

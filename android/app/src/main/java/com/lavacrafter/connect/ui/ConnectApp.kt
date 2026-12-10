@@ -310,6 +310,7 @@ internal fun ConnectApp(vm: ConnectViewModel = viewModel()) {
                                 },
                                 onDirect = { device, enabled -> setDirect(device.id, enabled) },
                                 onLink = { device, start -> vm.command(if (start) "start_link" else "stop_link", device.id) },
+                                onPreferDirect = { device, enabled -> vm.setPreferDirect(device.id, enabled) },
                             )
                         }
 

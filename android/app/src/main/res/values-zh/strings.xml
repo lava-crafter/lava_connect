@@ -165,5 +165,16 @@
     <string name="device_direct_up_frequency">已通过 Wi-Fi 直连（%1$d MHz）</string>
     <string name="device_direct_start">直接连接</string>
     <string name="device_direct_stop">断开直连</string>
+    <string name="device_direct_standby">直连已就绪，目前使用局域网</string>
+    <string name="device_direct_prefer">总是使用直连</string>
+    <string name="device_direct_prefer_description">扩展屏不先测量局域网，直接使用直连</string>
+    <string name="link_reason_lan_sufficient">使用局域网：速度足够（%1$s）</string>
+    <string name="link_reason_lan_slow">使用直连：局域网太慢（%1$s，直连 %2$s）</string>
+    <string name="link_reason_direct_not_faster">使用局域网：直连并不更快</string>
+    <string name="link_reason_direct_unreachable">使用局域网：这里用不了直连</string>
+    <string name="link_reason_direct_slow">已回到局域网：直连变慢了</string>
+    <string name="link_reason_remembered">按上次在此处的结果选择</string>
+    <string name="link_reason_preferred">按设置使用直连</string>
+    <string name="link_reason_timed_out">选择连接超时，保持当前连接</string>
     <string name="error_direct_permission">Wi-Fi 直连需要「附近设备」权限</string>
 </resources>
