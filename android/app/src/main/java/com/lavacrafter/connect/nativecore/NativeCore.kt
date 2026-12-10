@@ -11,6 +11,8 @@ object NativeCore {
         name: String,
         storageKey: String,
         port: Int,
+        /** `WifiDirectLink.HOST` / `JOIN` bits. */
+        wifiDirect: Int,
     ): Long
 
     external fun stop(handle: Long)

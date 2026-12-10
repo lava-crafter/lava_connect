@@ -157,4 +157,13 @@
     <string name="device_display_not_ready">需要在两台设备上都打开「扩展屏」</string>
     <string name="display_waiting">正在等待 %1$s 创建虚拟屏…</string>
     <string name="display_stopped">扩展屏已停止：%1$s</string>
+    <string name="device_direct">Wi-Fi 直连</string>
+    <string name="device_direct_description">不经过路由器直接连接这台设备；扩展屏开始前会先切换到直连</string>
+    <string name="device_direct_not_ready">需要在两台设备上都打开「Wi-Fi 直连」</string>
+    <string name="device_direct_connecting">正在建立 Wi-Fi 直连…</string>
+    <string name="device_direct_up">已通过 Wi-Fi 直连</string>
+    <string name="device_direct_up_frequency">已通过 Wi-Fi 直连（%1$d MHz）</string>
+    <string name="device_direct_start">直接连接</string>
+    <string name="device_direct_stop">断开直连</string>
+    <string name="error_direct_permission">Wi-Fi 直连需要「附近设备」权限</string>
 </resources>

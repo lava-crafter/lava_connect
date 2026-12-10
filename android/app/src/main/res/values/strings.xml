@@ -160,4 +160,13 @@
     <string name="device_display_not_ready">Turn on Second screen on both devices</string>
     <string name="display_waiting">Waiting for %1$s to create the display…</string>
     <string name="display_stopped">Second screen stopped: %1$s</string>
+    <string name="device_direct">Wi-Fi Direct</string>
+    <string name="device_direct_description">Connect straight to this device without the router; the second screen switches to it before starting</string>
+    <string name="device_direct_not_ready">Turn on Wi-Fi Direct on both devices</string>
+    <string name="device_direct_connecting">Setting up Wi-Fi Direct…</string>
+    <string name="device_direct_up">Connected over Wi-Fi Direct</string>
+    <string name="device_direct_up_frequency">Connected over Wi-Fi Direct (%1$d MHz)</string>
+    <string name="device_direct_start">Connect directly</string>
+    <string name="device_direct_stop">End Wi-Fi Direct</string>
+    <string name="error_direct_permission">Wi-Fi Direct needs the Nearby devices permission</string>
 </resources>

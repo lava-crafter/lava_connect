@@ -1,5 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/><uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/><uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/><uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK"/>
+    <!-- Wi-Fi Direct links (docs/wifi-direct.md): never used to derive location. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE"/><uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" tools:targetApi="33"/><uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="32"/><uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" android:maxSdkVersion="32"/>
+    <uses-feature android:name="android.hardware.wifi.direct" android:required="false"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/><uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <!-- Granted via Shizuku or adb for KDE Connect-style background clipboard reading. -->
     <uses-permission android:name="android.permission.READ_LOGS" tools:ignore="ProtectedPermissions"/><uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>

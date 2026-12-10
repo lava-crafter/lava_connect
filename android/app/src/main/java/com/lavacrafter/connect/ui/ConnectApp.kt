@@ -63,6 +63,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lavacrafter.connect.ConnectViewModel
 import com.lavacrafter.connect.ConnectionPreferences
 import com.lavacrafter.connect.R
+import com.lavacrafter.connect.link.WifiDirectLink
 import com.lavacrafter.connect.ui.adaptive.LavaNavigationLayout
 import com.lavacrafter.connect.ui.adaptive.LavaWindowClass
 import com.lavacrafter.connect.ui.adaptive.calculateLavaWindowClass
@@ -144,6 +145,29 @@ internal fun ConnectApp(vm: ConnectViewModel = viewModel()) {
                 }
             }
         if (needed.isEmpty()) vm.start() else permissions.launch(needed.toTypedArray())
+    }
+    // Wi-Fi Direct needs a runtime permission; ask when the user turns it on for a device.
+    var directDevice by rememberSaveable { mutableStateOf<String?>(null) }
+    val directDenied = stringResource(R.string.error_direct_permission)
+    val directPermissions =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+            val id = directDevice
+            directDevice = null
+            if (id != null && granted.values.all { it }) {
+                vm.command("set_capability", id, 7, true)
+            } else if (id != null) {
+                vm.showError(directDenied)
+            }
+        }
+    val setDirect: (String, Boolean) -> Unit = { id, enabled ->
+        val missing = WifiDirectLink.missingPermissions(context)
+        if (enabled && missing.isNotEmpty()) {
+            directDevice = id
+            directPermissions.launch(missing.toTypedArray())
+        } else {
+            // 7 = WIFI_DIRECT
+            vm.command("set_capability", id, 7, enabled)
+        }
     }
     val shareImage = {
         vm.receivedImage()?.let { uri ->
@@ -284,6 +308,8 @@ internal fun ConnectApp(vm: ConnectViewModel = viewModel()) {
                                             .intent(context, device.id, device.name),
                                     )
                                 },
+                                onDirect = { device, enabled -> setDirect(device.id, enabled) },
+                                onLink = { device, start -> vm.command(if (start) "start_link" else "stop_link", device.id) },
                             )
                         }
 

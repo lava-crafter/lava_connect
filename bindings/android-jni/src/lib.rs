@@ -9,7 +9,7 @@ use jni::{
 };
 use lava_core::{
     Command, CoreConfig, CoreEvent, CoreHandle, DisplayChannel, DisplayRole, InputEvent, InputKind,
-    LinkRole, RecvError,
+    LinkRole, LinkSupport, RecvError,
 };
 use std::{
     collections::HashMap,
@@ -180,6 +180,7 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_create
     name: JString<'local>,
     key: JString<'local>,
     port: jint,
+    wifi_direct: jint,
 ) -> jlong {
     unowned
         .with_env(|env| -> anyhow::Result<jlong> {
@@ -191,7 +192,11 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_create
                     .map_err(|_| anyhow::anyhow!("listen port must be 0–65535"))?,
                 storage_key: Some(string(env, key)?),
                 discovery: true,
-                wifi_direct: Default::default(),
+                // Bits from WifiDirectLink: 1 = can create a group, 2 = can join one.
+                wifi_direct: LinkSupport {
+                    host: wifi_direct & 1 != 0,
+                    join: wifi_direct & 2 != 0,
+                },
             };
             let core = CoreHandle::start(config)?;
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
