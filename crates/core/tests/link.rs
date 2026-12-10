@@ -2,8 +2,8 @@
 //! Wi-Fi Direct links over loopback QUIC. The test plays both platforms: the Android core hosts
 //! the "group" at 127.0.0.1 and the Linux core joins it, as in docs/wifi-direct.md route A.
 use lava_core::{
-    Command, CoreConfig, CoreEvent, CoreHandle, DISPLAY_HOST, DISPLAY_SINK, DisplayRequestParams,
-    LinkRole, LinkSupport, WIFI_DIRECT,
+    Command, CoreConfig, CoreEvent, CoreHandle, DISPLAY_HOST, DISPLAY_SINK, DisplayChannel,
+    DisplayRequestParams, LinkRole, LinkSupport, VideoFrame, WIFI_DIRECT,
 };
 use std::{
     cell::RefCell,
@@ -21,6 +21,7 @@ fn test_directory() -> tempfile::TempDir {
     }
     .unwrap()
 }
+#[track_caller]
 fn wait(mut check: impl FnMut() -> bool) {
     let start = Instant::now();
     while !check() {
@@ -38,6 +39,11 @@ struct Node {
 }
 impl Node {
     fn start(dir: &Path, name: &str, platform: &str, wifi_direct: LinkSupport) -> Self {
+        // RUST_LOG=lava_core=debug shows what the cores decide.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
         let config = CoreConfig {
             storage_dir: dir.into(),
             device_name: name.into(),
@@ -61,6 +67,7 @@ impl Node {
     fn poll(&self) {
         self.events.borrow_mut().extend(self.core.drain_events());
     }
+    #[track_caller]
     fn take<T>(&self, mut pick: impl FnMut(&CoreEvent) -> Option<T>) -> T {
         let mut found = None;
         wait(|| {
@@ -160,6 +167,7 @@ struct Requested {
     passphrase: String,
     frequency_mhz: u32,
 }
+#[track_caller]
 fn requested(node: &Node) -> Requested {
     node.take(|e| match e {
         CoreEvent::LinkRequested {
@@ -179,6 +187,7 @@ fn requested(node: &Node) -> Requested {
         _ => None,
     })
 }
+#[track_caller]
 fn released(node: &Node) -> (String, String) {
     node.take(|e| match e {
         CoreEvent::LinkReleased {
@@ -188,6 +197,7 @@ fn released(node: &Node) -> (String, String) {
     })
 }
 /// Plays both platforms through a successful link setup.
+#[track_caller]
 fn bring_up(desktop: &Node, tablet: &Node) -> String {
     let host = requested(tablet);
     assert_eq!(host.role, LinkRole::Host);
@@ -303,25 +313,32 @@ fn start_link_moves_the_connection_and_stop_returns_to_the_lan() {
     assert_eq!(desktop.device().direct_state, "idle");
 }
 
-#[test]
-fn second_screen_moves_to_the_link_before_it_starts() {
-    let (_dir, desktop, tablet) = pair();
-    allow_direct(&desktop, &tablet);
-    allow(&desktop, &tablet, DISPLAY_HOST);
-    allow(&tablet, &desktop, DISPLAY_SINK);
+/// Both sides allow the second screen and Wi-Fi Direct.
+fn allow_all(desktop: &Node, tablet: &Node) {
+    allow_direct(desktop, tablet);
+    allow(desktop, tablet, DISPLAY_HOST);
+    allow(tablet, desktop, DISPLAY_SINK);
     wait(|| tablet.device().display_ready);
+}
+fn prefer_direct(tablet: &Node, desktop: &Node) {
+    tablet.command(Command::SetPreferDirect {
+        device_id: desktop.id(),
+        enabled: true,
+    });
+    wait(|| tablet.device().prefer_direct);
+}
+fn request_display(tablet: &Node, desktop: &Node) {
     tablet.command(Command::RequestDisplay {
         device_id: desktop.id(),
         params: PARAMS,
     });
-    wait(|| tablet.device().display_state == "requesting");
-    bring_up(&desktop, &tablet);
-    // Only now, on the new connection, does the host hear about the request.
+}
+/// Host accepts the pending request; returns (host channel, sink channel).
+fn accept_display(desktop: &Node, tablet: &Node) -> (DisplayChannel, DisplayChannel) {
     let session_id = desktop.take(|e| match e {
         CoreEvent::DisplayRequested { session_id, .. } => Some(session_id.clone()),
         _ => None,
     });
-    assert!(connected(&desktop, "wifi_direct"));
     desktop.command(Command::AcceptDisplay {
         device_id: tablet.id(),
         session_id: session_id.clone(),
@@ -329,26 +346,101 @@ fn second_screen_moves_to_the_link_before_it_starts() {
         height: 1200,
         refresh_hz: 60,
     });
-    for node in [&desktop, &tablet] {
+    for node in [desktop, tablet] {
         node.take(|e| match e {
             CoreEvent::DisplayStarted { session_id: s, .. } if *s == session_id => Some(()),
             _ => None,
         });
     }
-    assert!(!tablet.saw(|e| matches!(e, CoreEvent::DisplayStopped { .. })));
+    (
+        desktop.core.take_display(&session_id).unwrap(),
+        tablet.core.take_display(&session_id).unwrap(),
+    )
+}
+/// Video reaches the sink: the host keeps offering keyframes (as an encoder answering keyframe
+/// requests would) until one arrives.
+#[track_caller]
+fn video_flows(host: &DisplayChannel, sink: &DisplayChannel) {
+    let start = Instant::now();
+    loop {
+        let _ = host.send_frame(VideoFrame {
+            pts_us: start.elapsed().as_micros() as u64 + 1,
+            keyframe: true,
+            data: vec![1; 1000],
+        });
+        if sink.next_frame(Duration::from_millis(50)).is_ok() {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no video");
+    }
+}
+
+#[test]
+fn a_fast_lan_carries_the_second_screen_without_touching_the_radio() {
+    let (_dir, desktop, tablet) = pair();
+    allow_all(&desktop, &tablet);
+    request_display(&tablet, &desktop);
+    let (host, sink) = accept_display(&desktop, &tablet);
+    video_flows(&host, &sink);
+    // Loopback easily carries the stream: measured, and no group was asked for.
+    let device = tablet.device();
+    assert_eq!(device.link, "lan");
+    assert_eq!(device.link_reason, "lan_sufficient");
+    assert!(device.lan_kbps > 10_000, "{}", device.lan_kbps);
+    assert!(!tablet.saw(|e| matches!(e, CoreEvent::LinkRequested { .. })));
+    assert!(!desktop.saw(|e| matches!(e, CoreEvent::LinkRequested { .. })));
+}
+
+#[test]
+fn preferring_direct_moves_to_the_link_before_the_second_screen_starts() {
+    let (_dir, desktop, tablet) = pair();
+    allow_all(&desktop, &tablet);
+    prefer_direct(&tablet, &desktop);
+    request_display(&tablet, &desktop);
+    wait(|| tablet.device().display_state == "requesting");
+    bring_up(&desktop, &tablet);
+    // Only now does the host hear about the request.
+    let (host, sink) = accept_display(&desktop, &tablet);
+    assert!(connected(&desktop, "wifi_direct") && connected(&tablet, "wifi_direct"));
+    assert_eq!(tablet.device().link_reason, "preferred");
+    video_flows(&host, &sink);
+}
+
+#[test]
+fn a_running_second_screen_follows_the_connection_onto_the_link_and_back() {
+    let (_dir, desktop, tablet) = pair();
+    allow_all(&desktop, &tablet);
+    request_display(&tablet, &desktop);
+    let (host, sink) = accept_display(&desktop, &tablet);
+    video_flows(&host, &sink);
+
+    // The user asks for Wi-Fi Direct while the screen runs.
+    tablet.command(Command::StartLink {
+        device_id: desktop.id(),
+    });
+    let link_id = bring_up(&desktop, &tablet);
+    video_flows(&host, &sink);
+
+    // The group disappears: the LAN connection, kept as the standby, takes over at once.
+    tablet.command(Command::LinkFailed {
+        link_id: link_id.clone(),
+        reason: "Wi-Fi Direct group ended".into(),
+    });
+    assert_eq!(released(&tablet).0, link_id);
+    assert_eq!(released(&desktop).0, link_id);
+    wait(|| connected(&desktop, "lan") && connected(&tablet, "lan"));
+    video_flows(&host, &sink);
+    for node in [&desktop, &tablet] {
+        assert!(!node.saw(|e| matches!(e, CoreEvent::DisplayStopped { .. })));
+    }
 }
 
 #[test]
 fn a_failed_link_falls_back_to_the_lan_for_the_second_screen() {
     let (_dir, desktop, tablet) = pair();
-    allow_direct(&desktop, &tablet);
-    allow(&desktop, &tablet, DISPLAY_HOST);
-    allow(&tablet, &desktop, DISPLAY_SINK);
-    wait(|| tablet.device().display_ready);
-    tablet.command(Command::RequestDisplay {
-        device_id: desktop.id(),
-        params: PARAMS,
-    });
+    allow_all(&desktop, &tablet);
+    prefer_direct(&tablet, &desktop);
+    request_display(&tablet, &desktop);
     let host = requested(&tablet);
     tablet.command(Command::LinkFailed {
         link_id: host.link_id.clone(),
@@ -360,6 +452,7 @@ fn a_failed_link_falls_back_to_the_lan_for_the_second_screen() {
         _ => None,
     });
     assert!(connected(&desktop, "lan") && connected(&tablet, "lan"));
+    assert_eq!(tablet.device().link_reason, "direct_unreachable");
     // The desktop never got as far as joining, so it has nothing to release.
     assert!(!desktop.saw(|e| matches!(e, CoreEvent::LinkReleased { .. })));
     desktop.command(Command::RejectDisplay {
@@ -373,10 +466,7 @@ fn a_failed_link_falls_back_to_the_lan_for_the_second_screen() {
     });
 
     // The failure is remembered: the next request goes straight over the LAN.
-    tablet.command(Command::RequestDisplay {
-        device_id: desktop.id(),
-        params: PARAMS,
-    });
+    request_display(&tablet, &desktop);
     desktop.take(|e| match e {
         CoreEvent::DisplayRequested { .. } => Some(()),
         _ => None,

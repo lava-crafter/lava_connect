@@ -7,8 +7,11 @@ mod security;
 pub use display::{
     CODEC_H264, DISPLAY_HOST, DISPLAY_SINK, DisplayChannel, DisplayRequestParams, DisplayRole,
     Feedback, InputEvent, InputKind, RecvError, SendError, VideoFrame,
+    bitrate_kbps as display_bitrate_kbps,
 };
-pub use runtime::{CoreConfig, CoreHandle, LinkRole, LinkSupport, WIFI_DIRECT};
+pub use runtime::{
+    CoreConfig, CoreHandle, LinkReason, LinkRole, LinkSupport, LinkVerdict, WIFI_DIRECT,
+};
 
 pub const DEFAULT_GROUP_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// UDP port the apps listen on unless the user picks another one. `0` means a random port.
@@ -59,12 +62,30 @@ pub struct Device {
     /// Both sides allow it and the peer is connected: a link can be brought up now.
     #[serde(default)]
     pub direct_ready: bool,
-    /// `idle`, `connecting` or `up`.
+    /// `idle`, `connecting`, `standby` (up, but the LAN carries the connection) or `up`.
     #[serde(default)]
     pub direct_state: String,
     /// Radio frequency of the link while it is up, 0 if unknown.
     #[serde(default)]
     pub direct_frequency_mhz: u32,
+    /// The local user prefers Wi-Fi Direct for the second screen (no measuring first).
+    #[serde(default)]
+    pub prefer_direct: bool,
+    /// Why the connection uses the path it does, from the last path selection
+    /// (`LinkReason` in snake_case), empty if none ran.
+    #[serde(default)]
+    pub link_reason: String,
+    /// Last measured rates (kbit/s) of the LAN and the direct link, 0 if not measured.
+    #[serde(default)]
+    pub lan_kbps: u32,
+    #[serde(default)]
+    pub direct_kbps: u32,
+    /// One end of the LAN connection is wired (as far as either device can tell).
+    #[serde(default)]
+    pub lan_wired: bool,
+    /// Round-trip time of the connection in use, in milliseconds.
+    #[serde(default)]
+    pub rtt_ms: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -229,6 +250,12 @@ pub enum Command {
     /// End the Wi-Fi Direct link with this peer; the connection returns to the LAN.
     StopLink {
         device_id: String,
+    },
+    /// Use Wi-Fi Direct for the second screen without measuring the LAN first (`true`), or
+    /// choose by measuring (`false`, the default). Turning Wi-Fi Direct off uses only the LAN.
+    SetPreferDirect {
+        device_id: String,
+        enabled: bool,
     },
     /// Host platform: the group of `LinkRequested` is up; the peer can reach this device at
     /// `address` (e.g. the group owner address `192.168.49.1`).

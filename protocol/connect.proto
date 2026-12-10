@@ -36,6 +36,11 @@ message DeviceInfo {
   repeated LinkRole link_roles = 7;
   // Set on a connection dialed over a Wi-Fi Direct link: the token from LinkHostReady.
   string link_token = 8;
+  // About the network this connection uses on the sender's side (Linux only; see
+  // docs/link-selection.md). Wired: the interface is not wireless. Place: a hash of the
+  // default gateway's MAC and the subnet, empty if unknown.
+  bool wired = 9;
+  bytes place = 10;
 }
 message PairRequest {}
 message PairConfirm {}
@@ -99,6 +104,11 @@ message LinkClose {
   string link_id = 1;
   string reason = 2;
 }
+// Either direction: carry everything over this kind of connection from now on (the sender
+// already does). Ignored if the receiver has no such connection.
+message PathSelect {
+  bool direct = 1;
+}
 message Envelope {
   // 9 was DisplayAccept in development builds; the accept now travels in DisplayOpen.
   reserved 9;
@@ -116,6 +126,7 @@ message Envelope {
     LinkAccept link_accept = 12;
     LinkHostReady link_host_ready = 13;
     LinkClose link_close = 14;
+    PathSelect path_select = 15;
   }
 }
 
@@ -128,6 +139,8 @@ message DisplayOpen {
   uint32 height = 3;
   uint32 refresh_hz = 4;
   string codec = 5;
+  // The session continues on this stream (the connection changed); the next frame is a keyframe.
+  bool resume = 6;
 }
 message DisplayFrame {
   uint64 pts_us = 1;
@@ -158,11 +171,25 @@ message DisplayInput {
   repeated InputEvent events = 1;
 }
 message DisplayKeyframeRequest {}
+// First message of a measurement stream (only to peers that announced WIFI_DIRECT): the opener
+// asks the peer to send ProbeData at this rate for this long, then finish the stream.
+message ProbeRequest {
+  uint32 rate_kbps = 1;
+  uint32 duration_ms = 2;
+}
+message ProbeData {
+  uint64 sent_us = 1; // since the sender started
+  bytes padding = 2;
+}
+// Every additional bidirectional stream carries these messages; the first one says what the
+// stream is for (DisplayOpen or ProbeRequest).
 message DisplayMessage {
   oneof body {
     DisplayOpen open = 1;
     DisplayFrame frame = 2;
     DisplayInput input = 3;
     DisplayKeyframeRequest keyframe_request = 4;
+    ProbeRequest probe_request = 5;
+    ProbeData probe_data = 6;
   }
 }

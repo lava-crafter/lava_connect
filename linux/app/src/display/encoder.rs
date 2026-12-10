@@ -25,11 +25,8 @@ pub fn pick_encoder(available: impl Fn(&str) -> bool) -> Option<&'static str> {
     ENCODERS.into_iter().find(|name| available(name))
 }
 
-/// About 0.07 bits per pixel per frame, within 4–40 Mbit/s.
-pub fn bitrate_kbps(width: u32, height: u32, fps: u32) -> u32 {
-    let bits = width as f64 * height as f64 * fps as f64 * 0.07;
-    ((bits / 1000.0) as u32).clamp(4_000, 40_000)
-}
+/// The core judges connections by this rate too, so it lives there.
+pub use lava_core::display_bitrate_kbps as bitrate_kbps;
 
 fn encoder_element(name: &str, kbps: u32, fps: u32) -> String {
     let gop = fps * KEYFRAME_SECONDS;
@@ -167,13 +164,6 @@ mod tests {
         );
         assert_eq!(pick_encoder(|n| n == "openh264enc"), Some("openh264enc"));
         assert_eq!(pick_encoder(|_| false), None);
-    }
-
-    #[test]
-    fn bitrate_scales_with_resolution_within_limits() {
-        assert_eq!(bitrate_kbps(1920, 1080, 60), 8709);
-        assert_eq!(bitrate_kbps(640, 480, 30), 4000);
-        assert_eq!(bitrate_kbps(7680, 4320, 60), 40000);
     }
 
     #[test]

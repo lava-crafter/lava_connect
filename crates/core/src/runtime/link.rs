@@ -66,8 +66,6 @@ pub(super) struct LinkState {
     pub frequency_mhz: u32,
     /// Joiner: where the host listens on the link.
     pub host_address: Option<SocketAddr>,
-    /// A second-screen request (session ID, parameters) waiting for the link.
-    pub display: Option<(String, DisplayRequestParams)>,
     /// Since when the link has carried nothing that needs it.
     pub idle_since: Option<Instant>,
 }
@@ -121,26 +119,15 @@ impl Actor {
             && session.remote_allowed.contains(&WIFI_DIRECT)
             && self.link_role(id, session).is_some()
     }
-    /// A second-screen request should first move the connection onto a direct link.
-    pub(super) fn link_wanted_for_display(&self, id: &str) -> bool {
-        let Some(session) = self.sessions.get(id) else {
-            return false;
-        };
-        !session.direct
-            && self.link_allowed(id, session)
-            && !self.links.contains_key(id)
-            && self
-                .link_backoff
-                .get(id)
-                .is_none_or(|until| *until <= Instant::now())
+    /// An automatic attempt failed recently: do not try again yet.
+    pub(super) fn link_backing_off(&self, id: &str) -> bool {
+        self.link_backoff
+            .get(id)
+            .is_some_and(|until| *until > Instant::now())
     }
-    /// Proposes a link to a connected peer. `keep`: the user asked for it.
-    pub(super) fn start_link(
-        &mut self,
-        id: &str,
-        keep: bool,
-        display: Option<(String, DisplayRequestParams)>,
-    ) -> Result<()> {
+    /// Proposes a link to a connected peer. `keep`: the user asked for it, so the connection
+    /// moves onto the link as soon as it is up and stays until `StopLink`.
+    pub(super) fn start_link(&mut self, id: &str, keep: bool) -> Result<()> {
         let session = self.sessions.get(id).context("device is not connected")?;
         ensure!(
             self.link_allowed(id, session),
@@ -148,12 +135,12 @@ impl Actor {
         );
         if let Some(link) = self.links.get_mut(id) {
             link.keep |= keep;
-            if display.is_some() {
-                link.display = display;
+            if keep && link.phase == LinkPhase::Up {
+                self.select_path(id, PathKind::Direct, true);
             }
             return Ok(());
         }
-        if session.direct {
+        if session.has_direct() {
             return Ok(());
         }
         let role = self.link_role(id, session).unwrap();
@@ -179,7 +166,6 @@ impl Actor {
                 token: None,
                 frequency_mhz: 0,
                 host_address: None,
-                display,
                 idle_since: None,
             },
         );
@@ -206,7 +192,7 @@ impl Actor {
                     Some("Wi-Fi Direct is not allowed on the other device")
                 } else if role != Some(expected) {
                     Some("the devices disagree on who creates the group")
-                } else if session.direct {
+                } else if session.has_direct() {
                     Some("already on a direct link")
                 } else {
                     match self.links.get(id) {
@@ -232,11 +218,7 @@ impl Actor {
                     return Ok(());
                 }
                 // Our own proposal (if any) gives way; keep what it was for.
-                let (keep, display) = self
-                    .links
-                    .remove(id)
-                    .map(|own| (own.keep, own.display))
-                    .unwrap_or_default();
+                let keep = self.links.remove(id).is_some_and(|own| own.keep);
                 session.send(Body::LinkAccept(proto::LinkAccept {
                     link_id: propose.link_id.clone(),
                 }))?;
@@ -254,7 +236,6 @@ impl Actor {
                         token: None,
                         frequency_mhz: 0,
                         host_address: None,
-                        display,
                         idle_since: None,
                     },
                 );
@@ -463,7 +444,9 @@ impl Actor {
             _ => LinkSession::Stale,
         }
     }
-    /// The connection over the link replaced the LAN one.
+    /// The connection over the link is up (as the standby, or the only one if the LAN
+    /// connection is gone). The selection, or the user who asked for it, decides whether to
+    /// move onto it.
     pub(super) fn link_up(&mut self, id: &str) {
         let Some(link) = self.links.get_mut(id) else {
             return;
@@ -471,9 +454,10 @@ impl Actor {
         link.phase = LinkPhase::Up;
         link.token = None;
         link.idle_since = None;
+        let keep = link.keep;
         // mDNS may also find the peer at its address on the link; never redial that later.
-        if let Some(session) = self.sessions.get(id) {
-            let ip = session.connection.remote_address().ip().to_canonical();
+        if let Some(connection) = self.sessions.get(id).and_then(|s| s.path(PathKind::Direct)) {
+            let ip = connection.remote_address().ip().to_canonical();
             if !self.link_ips.contains(&ip) {
                 self.link_ips.push_back(ip);
                 while self.link_ips.len() > 32 {
@@ -481,6 +465,10 @@ impl Actor {
                 }
             }
         }
+        if keep {
+            self.select_path(id, PathKind::Direct, true);
+        }
+        self.selection_link_done(id, true);
     }
     /// Ends the link with `id`. `notify_peer`: tell the peer over the current connection.
     /// `failed`: an automatic attempt failed (backs off) or a user-started one did (reported).
@@ -510,28 +498,39 @@ impl Actor {
                     .insert(id.to_owned(), Instant::now() + LINK_BACKOFF);
             }
         }
-        // The connection over the link goes with it; the usual reconnect finds the LAN.
-        if link.phase == LinkPhase::Up
-            && self.sessions.get(id).is_some_and(|s| s.direct)
-            && let Some(session) = self.sessions.remove(id)
+        // The connection over the link goes with it: carry on over the LAN connection if
+        // there is one, otherwise the usual reconnect finds the LAN.
+        if let Some(session) = self.sessions.get_mut(id)
+            && session.direct
         {
-            if notify_peer {
-                // Let the LinkClose reach the peer before the connection goes.
-                Box::new(session).close_soon();
-            } else {
-                session.close();
+            if session.standby.is_some() {
+                session.swap();
+                self.path_changed(id);
+            } else if let Some(session) = self.sessions.remove(id) {
+                if notify_peer {
+                    // Let the LinkClose reach the peer before the connection goes.
+                    Box::new(session).close_soon();
+                } else {
+                    session.close();
+                }
             }
         }
-        // A second-screen request that waited for the link goes over the LAN instead.
-        if let Some((session_id, params)) = link.display {
-            self.send_display_request(id, session_id, params);
+        if let Some(session) = self.sessions.get_mut(id)
+            && session.standby.as_ref().is_some_and(|p| p.direct)
+            && let Some(path) = session.standby.take()
+        {
+            if notify_peer {
+                path.close_soon();
+            } else {
+                path.connection.close(0u8.into(), b"link ended");
+            }
         }
+        self.selection_link_done(id, false);
     }
-    /// Timeouts, revoked permissions, idle links and second-screen requests waiting for one.
+    /// Timeouts, revoked permissions, lost and idle links.
     pub(super) fn reconcile_links(&mut self) {
         let now = Instant::now();
         let mut ended = Vec::new();
-        let mut ready_displays = Vec::new();
         for (id, link) in &mut self.links {
             let session = self.sessions.get(id);
             let allowed = self
@@ -549,10 +548,12 @@ impl Actor {
             } else if link.phase == LinkPhase::Up
                 && let Some(session) = session
             {
-                if link.display.is_some() && session.remote_ready {
-                    ready_displays.push(id.clone());
+                if !session.has_direct() {
+                    ended.push((id.clone(), "Wi-Fi Direct link lost", false));
+                    continue;
                 }
-                let busy = link.keep || link.display.is_some() || session.display.is_some();
+                let busy =
+                    link.keep || session.display.is_some() || self.selections.contains_key(id);
                 if busy {
                     link.idle_since = None;
                 } else if now - *link.idle_since.get_or_insert(now) > LINK_IDLE {
@@ -562,13 +563,6 @@ impl Actor {
         }
         for (id, reason, failed) in ended {
             self.end_link(&id, reason, true, failed);
-        }
-        for id in ready_displays {
-            if let Some((session_id, params)) =
-                self.links.get_mut(&id).and_then(|l| l.display.take())
-            {
-                self.send_display_request(&id, session_id, params);
-            }
         }
     }
     /// Releases every platform link, e.g. when the core stops.

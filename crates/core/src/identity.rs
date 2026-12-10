@@ -115,6 +115,24 @@ pub struct TrustedDevice {
     /// Manually entered address used to reconnect when mDNS cannot find the peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<std::net::SocketAddr>,
+    /// Use Wi-Fi Direct whenever the second screen runs, without measuring the LAN first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_direct: bool,
+    /// What path selection learned with this peer at each place (docs/link-selection.md),
+    /// newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<PlaceMemory>,
+}
+/// A path verdict for one place: a hash, never the network's name or addresses.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlaceMemory {
+    pub place: String,
+    /// `lan`, `direct` or `unreachable`.
+    pub verdict: String,
+    pub lan_kbps: u32,
+    pub direct_kbps: u32,
+    /// Unix time in seconds.
+    pub at: u64,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TrustStore {
@@ -253,6 +271,8 @@ mod tests {
                     platform: "android".into(),
                     allowed: vec![2],
                     address: None,
+                    prefer_direct: false,
+                    places: Vec::new(),
                 },
             )]))
             .unwrap(),
