@@ -934,6 +934,83 @@ impl Actor {
         self.refresh();
         Ok(())
     }
+    /// Messages about the session itself: pairing, grants (`Ready`) and keepalive.
+    fn session_wire(&mut self, id: &str, body: Option<Body>) -> Result<()> {
+        let session = self.sessions.get_mut(id).unwrap();
+        match body.context("empty protocol message")? {
+            Body::PairRequest(_) => {
+                if !session.pairing {
+                    // A peer cannot reset confirmations/code by repeatedly requesting.
+                    session.pairing = true;
+                    session.started = Instant::now();
+                    session.local_confirm = false;
+                    session.remote_confirm = false;
+                }
+            }
+            Body::PairConfirm(_) => {
+                ensure!(session.pairing, "unexpected pairing confirmation");
+                session.remote_confirm = true;
+            }
+            Body::PairCancel(_) => {
+                session.close();
+            }
+            Body::Ready(ready) => {
+                ensure!(
+                    ready.allowed.len() <= 8
+                        && ready
+                            .allowed
+                            .iter()
+                            .all(|c| (1..=4).contains(c) || *c == WIFI_DIRECT),
+                    "invalid permissions"
+                );
+                ensure!(
+                    ready.clipboard_group_ids.len() <= 1,
+                    "too many active groups"
+                );
+                for group_id in &ready.clipboard_group_ids {
+                    validate_group_id(group_id)?;
+                }
+                ensure!(
+                    ready.clipboard_groups_supported || ready.clipboard_group_ids.is_empty(),
+                    "invalid group negotiation"
+                );
+                session.remote_ready = true;
+                session.remote_allowed = ready.allowed;
+                session.remote_groups = ready.clipboard_group_ids;
+                session.remote_groups_supported = ready.clipboard_groups_supported;
+            }
+            Body::Clipboard(_) => unreachable!("routed to receive_clipboard"),
+            Body::Hello(_) => bail!("duplicate hello"),
+            Body::Ping(_) => {}
+            Body::DisplayRequest(_) | Body::DisplayStop(_) => {
+                unreachable!("routed to display_wire")
+            }
+            Body::LinkPropose(_)
+            | Body::LinkAccept(_)
+            | Body::LinkHostReady(_)
+            | Body::LinkClose(_)
+            | Body::PathSelect(_) => unreachable!("routed to link_wire"),
+        }
+        Ok(())
+    }
+    /// Service messages need a paired, trusted peer; from anyone else they close the session.
+    fn require_paired(&self, id: &str, service: &str) -> Result<()> {
+        let session = &self.sessions[id];
+        if session.pairing || !self.trust.devices.contains_key(id) {
+            session.close();
+            bail!("{service} message from an unpaired device");
+        }
+        Ok(())
+    }
+    /// Closes the session with `id` if `result` is an error, and passes it on.
+    fn close_on_error(&self, id: &str, result: Result<()>) -> Result<()> {
+        if result.is_err()
+            && let Some(session) = self.sessions.get(id)
+        {
+            session.close();
+        }
+        result
+    }
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::CreateGroup { name } => {
@@ -1282,158 +1359,51 @@ impl Actor {
                 id,
                 serial,
                 message,
-            } if matches!(
-                message.body,
-                Some(Body::DisplayRequest(_) | Body::DisplayStop(_))
-            ) =>
-            {
-                let Some(session) = self.sessions.get(&id).filter(|s| s.owns(serial)) else {
-                    return Ok(());
-                };
-                if session.pairing || !self.trust.devices.contains_key(&id) {
-                    session.close();
-                    bail!("display message from an unpaired device");
-                }
-                let result = self.display_wire(&id, message.body.unwrap());
-                if result.is_err()
-                    && let Some(session) = self.sessions.get(&id)
-                {
-                    session.close();
-                }
-                result?;
-            }
-            NetworkEvent::Wire {
-                id,
-                serial,
-                message,
-            } if matches!(
-                message.body,
-                Some(
-                    Body::LinkPropose(_)
-                        | Body::LinkAccept(_)
-                        | Body::LinkHostReady(_)
-                        | Body::LinkClose(_)
-                        | Body::PathSelect(_)
-                )
-            ) =>
-            {
-                let Some(session) = self.sessions.get(&id).filter(|s| s.owns(serial)) else {
-                    return Ok(());
-                };
-                if session.pairing || !self.trust.devices.contains_key(&id) {
-                    session.close();
-                    bail!("link message from an unpaired device");
-                }
-                let result = match message.body.unwrap() {
-                    Body::PathSelect(select) => {
-                        let kind = if select.direct {
-                            PathKind::Direct
-                        } else {
-                            PathKind::Lan
-                        };
-                        self.select_path(&id, kind, false);
-                        Ok(())
-                    }
-                    body => self.link_wire(&id, body),
-                };
-                if result.is_err()
-                    && let Some(session) = self.sessions.get(&id)
-                {
-                    session.close();
-                }
-                result?;
-            }
-            NetworkEvent::Wire {
-                id,
-                serial,
-                message,
-            } if matches!(message.body, Some(Body::Clipboard(_))) => {
+            } => {
                 if !self.sessions.get(&id).is_some_and(|s| s.owns(serial)) {
                     return Ok(());
                 }
-                let Some(Body::Clipboard(payload)) = message.body else {
-                    unreachable!()
-                };
-                let result = self.receive_clipboard(&id, payload);
-                if result.is_err()
-                    && let Some(session) = self.sessions.get(&id)
-                {
-                    session.close();
-                }
-                result?;
-                self.finish_pair(&id)?;
-            }
-            NetworkEvent::Wire {
-                id,
-                serial,
-                message,
-            } => {
-                let Some(session) = self.sessions.get_mut(&id).filter(|s| s.owns(serial)) else {
-                    return Ok(());
-                };
-                let result: Result<()> = (|| {
-                    match message.body.context("empty protocol message")? {
-                        Body::PairRequest(_) => {
-                            if !session.pairing {
-                                // A peer cannot reset confirmations/code by repeatedly requesting.
-                                session.pairing = true;
-                                session.started = Instant::now();
-                                session.local_confirm = false;
-                                session.remote_confirm = false;
-                            }
-                        }
-                        Body::PairConfirm(_) => {
-                            ensure!(session.pairing, "unexpected pairing confirmation");
-                            session.remote_confirm = true;
-                        }
-                        Body::PairCancel(_) => {
-                            session.close();
-                        }
-                        Body::Ready(ready) => {
-                            ensure!(
-                                ready.allowed.len() <= 8
-                                    && ready
-                                        .allowed
-                                        .iter()
-                                        .all(|c| (1..=4).contains(c) || *c == WIFI_DIRECT),
-                                "invalid permissions"
-                            );
-                            ensure!(
-                                ready.clipboard_group_ids.len() <= 1,
-                                "too many active groups"
-                            );
-                            for group_id in &ready.clipboard_group_ids {
-                                validate_group_id(group_id)?;
-                            }
-                            ensure!(
-                                ready.clipboard_groups_supported
-                                    || ready.clipboard_group_ids.is_empty(),
-                                "invalid group negotiation"
-                            );
-                            session.remote_ready = true;
-                            session.remote_allowed = ready.allowed;
-                            session.remote_groups = ready.clipboard_group_ids;
-                            session.remote_groups_supported = ready.clipboard_groups_supported;
-                        }
-                        Body::Clipboard(_) => unreachable!("routed to receive_clipboard"),
-                        Body::Hello(_) => bail!("duplicate hello"),
-                        Body::Ping(_) => {}
-                        Body::DisplayRequest(_) | Body::DisplayStop(_) => {
-                            unreachable!("routed to display_wire")
-                        }
-                        Body::LinkPropose(_)
+                // Control-stream messages, by service. A message the service rejects closes
+                // the session.
+                match message.body {
+                    Some(body @ (Body::DisplayRequest(_) | Body::DisplayStop(_))) => {
+                        self.require_paired(&id, "display")?;
+                        let result = self.display_wire(&id, body);
+                        self.close_on_error(&id, result)?;
+                    }
+                    Some(
+                        body @ (Body::LinkPropose(_)
                         | Body::LinkAccept(_)
                         | Body::LinkHostReady(_)
                         | Body::LinkClose(_)
-                        | Body::PathSelect(_) => unreachable!("routed to link_wire"),
+                        | Body::PathSelect(_)),
+                    ) => {
+                        self.require_paired(&id, "link")?;
+                        let result = match body {
+                            Body::PathSelect(select) => {
+                                let kind = if select.direct {
+                                    PathKind::Direct
+                                } else {
+                                    PathKind::Lan
+                                };
+                                self.select_path(&id, kind, false);
+                                Ok(())
+                            }
+                            body => self.link_wire(&id, body),
+                        };
+                        self.close_on_error(&id, result)?;
                     }
-                    Ok(())
-                })();
-                if result.is_err() {
-                    session.close();
+                    Some(Body::Clipboard(payload)) => {
+                        let result = self.receive_clipboard(&id, payload);
+                        self.close_on_error(&id, result)?;
+                        self.finish_pair(&id)?;
+                    }
+                    body => {
+                        let result = self.session_wire(&id, body);
+                        self.close_on_error(&id, result)?;
+                        self.finish_pair(&id)?;
+                    }
                 }
-                result?;
-                self.finish_pair(&id)?;
             }
             NetworkEvent::Closed { id, serial } => {
                 if let Some(session) = self.sessions.get_mut(&id) {
