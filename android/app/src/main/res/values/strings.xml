@@ -160,4 +160,24 @@
     <string name="device_display_not_ready">Turn on Second screen on both devices</string>
     <string name="display_waiting">Waiting for %1$s to create the display…</string>
     <string name="display_stopped">Second screen stopped: %1$s</string>
+    <string name="device_direct">Wi-Fi Direct</string>
+    <string name="device_direct_description">Connect straight to this device without the router; the second screen switches to it before starting</string>
+    <string name="device_direct_not_ready">Turn on Wi-Fi Direct on both devices</string>
+    <string name="device_direct_connecting">Setting up Wi-Fi Direct…</string>
+    <string name="device_direct_up">Connected over Wi-Fi Direct</string>
+    <string name="device_direct_up_frequency">Connected over Wi-Fi Direct (%1$d MHz)</string>
+    <string name="device_direct_start">Connect directly</string>
+    <string name="device_direct_stop">End Wi-Fi Direct</string>
+    <string name="device_direct_standby">Wi-Fi Direct is ready; the LAN is in use</string>
+    <string name="device_direct_prefer">Always use Wi-Fi Direct</string>
+    <string name="device_direct_prefer_description">For the second screen, without measuring the LAN first</string>
+    <string name="link_reason_lan_sufficient">Using the LAN: it is fast enough (%1$s)</string>
+    <string name="link_reason_lan_slow">Using Wi-Fi Direct: the LAN was too slow (%1$s, direct %2$s)</string>
+    <string name="link_reason_direct_not_faster">Using the LAN: Wi-Fi Direct was not faster</string>
+    <string name="link_reason_direct_unreachable">Using the LAN: Wi-Fi Direct could not be used here</string>
+    <string name="link_reason_direct_slow">Back on the LAN: Wi-Fi Direct slowed down</string>
+    <string name="link_reason_remembered">Chosen as last time at this place</string>
+    <string name="link_reason_preferred">Using Wi-Fi Direct as set</string>
+    <string name="link_reason_timed_out">Choosing the connection took too long; kept the current one</string>
+    <string name="error_direct_permission">Wi-Fi Direct needs the Nearby devices permission</string>
 </resources>

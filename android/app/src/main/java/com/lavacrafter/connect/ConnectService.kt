@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import com.lavacrafter.connect.display.ActiveDisplay
 import com.lavacrafter.connect.display.DisplaySessions
+import com.lavacrafter.connect.link.WifiDirectLink
 import com.lavacrafter.connect.nativecore.NativeCore
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +46,23 @@ data class DeviceInfo(
     val displayReady: Boolean = false,
     /** `idle`, `requesting` or `active`. */
     val displayState: String = "idle",
+    /** How the connected peer is reached: `lan` or `wifi_direct`; empty while offline. */
+    val link: String = "",
+    /** Both devices can bring up a Wi-Fi Direct link together (known while connected). */
+    val directSupported: Boolean = false,
+    val directEnabled: Boolean = false,
+    /** Both sides allow Wi-Fi Direct and the peer is connected. */
+    val directReady: Boolean = false,
+    /** `idle`, `connecting`, `standby` (up, but the LAN is in use) or `up`. */
+    val directState: String = "idle",
+    val directFrequencyMhz: Int = 0,
+    /** Use Wi-Fi Direct for the second screen without measuring the LAN first. */
+    val preferDirect: Boolean = false,
+    /** Why the connection uses its path (core `LinkReason`), empty if not chosen yet. */
+    val linkReason: String = "",
+    /** Last measured rates in kbit/s, 0 if not measured. */
+    val lanKbps: Int = 0,
+    val directKbps: Int = 0,
 )
 
 data class ClipboardGroup(
@@ -91,6 +109,7 @@ class ConnectService : Service() {
     private val binder = LocalBinder()
     private val clipboard by lazy { getSystemService(ClipboardManager::class.java) }
     private var logWatcher: Job? = null
+    private var wifiDirect: WifiDirectLink? = null
 
     // Owned by the current watcher; a stopped watcher must never touch its successor's process.
     private var logProcess: AtomicReference<Process?>? = null
@@ -173,6 +192,7 @@ class ConnectService : Service() {
                                 .take(64),
                             key,
                             port,
+                            WifiDirectLink.support(this@ConnectService),
                         )
                     val native =
                         try {
@@ -191,6 +211,10 @@ class ConnectService : Service() {
                         } else {
                             handle = native
                             DisplaySessions.commands = { command -> NativeCore.command(native, command.toString()) }
+                            wifiDirect =
+                                WifiDirectLink(this@ConnectService, scope) { command ->
+                                    if (handle == native) NativeCore.command(native, command.toString())
+                                }
                             updateBackgroundRead()
                         }
                     }
@@ -246,6 +270,16 @@ class ConnectService : Service() {
                                     d.optBoolean("display_enabled"),
                                     d.optBoolean("display_ready"),
                                     d.optString("display_state", "idle"),
+                                    d.optString("link"),
+                                    d.optBoolean("direct_supported"),
+                                    d.optBoolean("direct_enabled"),
+                                    d.optBoolean("direct_ready"),
+                                    d.optString("direct_state", "idle"),
+                                    d.optInt("direct_frequency_mhz"),
+                                    d.optBoolean("prefer_direct"),
+                                    d.optString("link_reason"),
+                                    d.optInt("lan_kbps"),
+                                    d.optInt("direct_kbps"),
                                 )
                             }
                         }
@@ -315,6 +349,21 @@ class ConnectService : Service() {
                                 ),
                             ).forEach { NativeCore.displayClose(it) }
                     }
+                }
+
+                "link_requested" -> {
+                    wifiDirect?.request(event) ?: NativeCore.command(
+                        requireHandle(),
+                        JSONObject()
+                            .put("type", "link_failed")
+                            .put("link_id", event.getString("link_id"))
+                            .put("reason", "Wi-Fi Direct is unavailable")
+                            .toString(),
+                    )
+                }
+
+                "link_released" -> {
+                    wifiDirect?.release(event.getString("link_id"))
                 }
 
                 "display_stopped" -> {
@@ -596,6 +645,8 @@ class ConnectService : Service() {
         scope.launch {
             coreJob?.cancelAndJoin()
             stopLogWatcher()
+            wifiDirect?.close()
+            wifiDirect = null
             val native = handle
             handle = 0L
             if (native != 0L) withContext(NonCancellable + Dispatchers.IO) { runCatching { NativeCore.stop(native) } }
@@ -637,6 +688,8 @@ class ConnectService : Service() {
 
     private fun endConnection() {
         stopLogWatcher()
+        wifiDirect?.close()
+        wifiDirect = null
         DisplaySessions.commands = null
         if (handle != 0L) {
             runCatching { NativeCore.stop(handle) }

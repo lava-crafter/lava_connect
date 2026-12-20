@@ -14,6 +14,17 @@ enum Capability {
   DISPLAY_HOST = 3;
   // This device can show a peer's virtual display and send input back.
   DISPLAY_SINK = 4;
+  // 5 and 6 are planned for keyboard and mouse control (docs/remote-input.md).
+  // This device can bring up a Wi-Fi Direct link (docs/wifi-direct.md).
+  WIFI_DIRECT = 7;
+}
+// What this device can do to bring up a Wi-Fi Direct link.
+enum LinkRole {
+  LINK_ROLE_UNKNOWN = 0;
+  // Create a group (be its owner) with a given network name and passphrase.
+  LINK_HOST = 1;
+  // Join a group given its network name and passphrase.
+  LINK_JOIN = 2;
 }
 message DeviceInfo {
   string id = 1; // SHA-256 of the DER identity certificate
@@ -22,6 +33,14 @@ message DeviceInfo {
   string version = 4;
   repeated Capability capabilities = 5;
   uint32 protocol_version = 6;
+  repeated LinkRole link_roles = 7;
+  // Set on a connection dialed over a Wi-Fi Direct link: the token from LinkHostReady.
+  string link_token = 8;
+  // About the network this connection uses on the sender's side (Linux only; see
+  // docs/link-selection.md). Wired: the interface is not wireless. Place: a hash of the
+  // default gateway's MAC and the subnet, empty if unknown.
+  bool wired = 9;
+  bytes place = 10;
 }
 message PairRequest {}
 message PairConfirm {}
@@ -61,6 +80,35 @@ message DisplayStop {
   string session_id = 1;
   string reason = 2;
 }
+// Ask the peer to bring up a Wi-Fi Direct link. The proposer picks the credentials; they only
+// protect the radio link, identity still comes from the TLS certificate.
+message LinkPropose {
+  string link_id = 1;    // UUID chosen by the proposer
+  string ssid = 2;       // DIRECT-xy-...
+  string passphrase = 3; // 8-63 printable ASCII
+  bool proposer_hosts = 4;
+}
+message LinkAccept {
+  string link_id = 1;
+}
+// Host -> joiner: the group is up; join it and dial `address`:`port` with `token` in Hello.
+message LinkHostReady {
+  string link_id = 1;
+  string address = 2;
+  uint32 port = 3;
+  uint32 frequency_mhz = 4;
+  string token = 5;
+}
+// Either direction: refuse, abandon or end the link.
+message LinkClose {
+  string link_id = 1;
+  string reason = 2;
+}
+// Either direction: carry everything over this kind of connection from now on (the sender
+// already does). Ignored if the receiver has no such connection.
+message PathSelect {
+  bool direct = 1;
+}
 message Envelope {
   // 9 was DisplayAccept in development builds; the accept now travels in DisplayOpen.
   reserved 9;
@@ -74,6 +122,11 @@ message Envelope {
     Ping ping = 7;
     DisplayRequest display_request = 8;
     DisplayStop display_stop = 10;
+    LinkPropose link_propose = 11;
+    LinkAccept link_accept = 12;
+    LinkHostReady link_host_ready = 13;
+    LinkClose link_close = 14;
+    PathSelect path_select = 15;
   }
 }
 
@@ -86,6 +139,8 @@ message DisplayOpen {
   uint32 height = 3;
   uint32 refresh_hz = 4;
   string codec = 5;
+  // The session continues on this stream (the connection changed); the next frame is a keyframe.
+  bool resume = 6;
 }
 message DisplayFrame {
   uint64 pts_us = 1;
@@ -116,11 +171,25 @@ message DisplayInput {
   repeated InputEvent events = 1;
 }
 message DisplayKeyframeRequest {}
+// First message of a measurement stream (only to peers that announced WIFI_DIRECT): the opener
+// asks the peer to send ProbeData at this rate for this long, then finish the stream.
+message ProbeRequest {
+  uint32 rate_kbps = 1;
+  uint32 duration_ms = 2;
+}
+message ProbeData {
+  uint64 sent_us = 1; // since the sender started
+  bytes padding = 2;
+}
+// Every additional bidirectional stream carries these messages; the first one says what the
+// stream is for (DisplayOpen or ProbeRequest).
 message DisplayMessage {
   oneof body {
     DisplayOpen open = 1;
     DisplayFrame frame = 2;
     DisplayInput input = 3;
     DisplayKeyframeRequest keyframe_request = 4;
+    ProbeRequest probe_request = 5;
+    ProbeData probe_data = 6;
   }
 }

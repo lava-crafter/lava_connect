@@ -112,8 +112,9 @@ pub fn endpoint(identity: &Identity, port: u16) -> Result<quinn::Endpoint> {
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
-    // The control stream plus one display stream (second screen).
-    transport.max_concurrent_bidi_streams(2u8.into());
+    // The control stream, one display stream (second screen), and measurement streams while
+    // choosing a path (docs/link-selection.md).
+    transport.max_concurrent_bidi_streams(4u8.into());
     // Bounds data in flight per stream, so a stalled network cannot queue seconds of video.
     transport.stream_receive_window((512u32 * 1024).into());
     transport.max_concurrent_uni_streams(0u8.into());

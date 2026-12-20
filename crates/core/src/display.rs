@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use lava_protocol::{self as proto, Message, display_message::Body as DisplayBody};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -36,6 +37,70 @@ const MAX_INPUT_BATCH: usize = 64;
 /// Input events per second accepted from a sink; the rest are dropped.
 const MAX_INPUT_RATE: u32 = 2000;
 const MAX_DIMENSION: u32 = 8192;
+/// How far back the sink's delay baseline reaches, and the window judged against it.
+const DELAY_HISTORY: Duration = Duration::from_secs(60);
+const DELAY_WINDOW: Duration = Duration::from_secs(5);
+
+/// Video bitrate the host encodes at: about 0.07 bits per pixel per frame, within 4–40 Mbit/s.
+/// The core uses it to judge whether a connection can carry the second screen.
+pub fn bitrate_kbps(width: u32, height: u32, fps: u32) -> u32 {
+    let bits = width as f64 * height as f64 * fps as f64 * 0.07;
+    ((bits / 1000.0) as u32).clamp(4_000, 40_000)
+}
+
+/// Sink: how late frames arrive compared with the best seen recently. Clocks of the two
+/// devices differ, but only changes of arrival minus capture time matter, so they cancel out.
+#[derive(Default)]
+pub(crate) struct DelayMonitor {
+    /// (arrival, arrival minus capture time in µs), oldest first.
+    samples: Mutex<VecDeque<(Instant, i64)>>,
+    /// Origin for arrival times and the newest capture time seen.
+    state: Mutex<Option<(Instant, u64)>>,
+}
+impl DelayMonitor {
+    fn record(&self, pts_us: u64) {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let (origin, newest) = state.get_or_insert((now, 0));
+        // Resent frames (a static desktop's keepalive) may carry an old time; skip them.
+        if pts_us <= *newest && *newest != 0 {
+            return;
+        }
+        *newest = pts_us;
+        let delay = (now - *origin).as_micros() as i64 - pts_us as i64;
+        drop(state);
+        let mut samples = self.samples.lock().unwrap();
+        samples.push_back((now, delay));
+        while samples
+            .front()
+            .is_some_and(|(at, _)| now - *at > DELAY_HISTORY)
+        {
+            samples.pop_front();
+        }
+    }
+    /// Extra delay (ms) of the last few seconds over the recent best; None without enough frames.
+    pub(crate) fn excess_ms(&self) -> Option<u32> {
+        let samples = self.samples.lock().unwrap();
+        excess_ms(samples.iter().copied(), Instant::now())
+    }
+}
+/// The 90th percentile of delays in the last `DELAY_WINDOW` minus the minimum of all samples.
+fn excess_ms(samples: impl Iterator<Item = (Instant, i64)>, now: Instant) -> Option<u32> {
+    let mut floor = i64::MAX;
+    let mut recent = Vec::new();
+    for (at, delay) in samples {
+        floor = floor.min(delay);
+        if now.saturating_duration_since(at) <= DELAY_WINDOW {
+            recent.push(delay);
+        }
+    }
+    if recent.len() < 5 {
+        return None;
+    }
+    recent.sort_unstable();
+    let p90 = recent[(recent.len() * 9 / 10).min(recent.len() - 1)];
+    Some(((p90 - floor).max(0) / 1000) as u32)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -348,12 +413,21 @@ pub(crate) enum Pump {
         feedback: mpsc::SyncSender<Feedback>,
         dropping: Arc<AtomicBool>,
         keyframe: Arc<AtomicBool>,
+        /// Set when a frame was dropped or the stream changed: send nothing until a keyframe.
+        waiting: bool,
     },
     Sink {
         frames: mpsc::SyncSender<VideoFrame>,
         out: async_mpsc::Receiver<SinkOut>,
+        monitor: Arc<DelayMonitor>,
     },
 }
+
+/// A new stream (and its connection) for a running session; see `Pump::drive`.
+pub(crate) type Stream = (quinn::Connection, quinn::SendStream, quinn::RecvStream);
+pub(crate) type StreamSwitch = async_mpsc::Sender<Stream>;
+/// How long a session whose connection was lost waits for the stream on the other one.
+const SWITCH_GRACE: Duration = Duration::from_secs(3);
 
 pub(crate) fn channel(session_id: String, role: DisplayRole) -> (DisplayChannel, Pump) {
     match role {
@@ -377,6 +451,7 @@ pub(crate) fn channel(session_id: String, role: DisplayRole) -> (DisplayChannel,
                     feedback: feedback_tx,
                     dropping,
                     keyframe,
+                    waiting: false,
                 },
             )
         }
@@ -394,6 +469,7 @@ pub(crate) fn channel(session_id: String, role: DisplayRole) -> (DisplayChannel,
                 Pump::Sink {
                     frames: frames_tx,
                     out: out_rx,
+                    monitor: Arc::default(),
                 },
             )
         }
@@ -401,18 +477,74 @@ pub(crate) fn channel(session_id: String, role: DisplayRole) -> (DisplayChannel,
 }
 
 impl Pump {
+    /// Sink: arrival delays of this session's frames.
+    pub(crate) fn monitor(&self) -> Option<Arc<DelayMonitor>> {
+        match self {
+            Pump::Sink { monitor, .. } => Some(monitor.clone()),
+            Pump::Host { .. } => None,
+        }
+    }
+
+    /// Runs the session on `stream`, moving to each stream that arrives on `next` (the
+    /// connection changed) without ending the session. If the connection is lost, waits a
+    /// moment for the stream on the other connection. Returns why the session ended.
+    pub(crate) async fn drive(
+        mut self,
+        stream: Stream,
+        mut next: async_mpsc::Receiver<Stream>,
+    ) -> Result<&'static str> {
+        let (mut connection, mut send, mut recv) = stream;
+        loop {
+            let switched = tokio::select! {
+                result = self.run(&mut send, &mut recv) => {
+                    // The connection went, or the peer dropped this stream because it already
+                    // moved (its reset can overtake the new stream): wait for the new one.
+                    // Malformed data still ends the session at once.
+                    let moved = result.as_ref().is_err_and(|error| {
+                        connection.close_reason().is_some() || is_stream_error(error)
+                    });
+                    if !moved {
+                        return result;
+                    }
+                    match tokio::time::timeout(SWITCH_GRACE, next.recv()).await {
+                        Ok(Some(stream)) => stream,
+                        _ => return result,
+                    }
+                }
+                Some(stream) = next.recv() => stream,
+            };
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            (connection, send, recv) = switched;
+            let _ = send.set_priority(0);
+            if let Pump::Host {
+                waiting,
+                keyframe,
+                feedback,
+                ..
+            } = &mut self
+            {
+                // The sink decodes the new stream from a keyframe.
+                *waiting = true;
+                keyframe.store(true, Ordering::Relaxed);
+                let _ = feedback.try_send(Feedback::KeyframeRequest);
+            }
+        }
+    }
+
     /// Moves data until either side ends. Returns why the session ended.
-    pub(crate) async fn run(
-        self,
-        mut send: quinn::SendStream,
-        mut recv: quinn::RecvStream,
+    async fn run(
+        &mut self,
+        send: &mut quinn::SendStream,
+        recv: &mut quinn::RecvStream,
     ) -> Result<&'static str> {
         match self {
             Pump::Host {
-                mut frames,
+                frames,
                 feedback,
                 dropping,
                 keyframe,
+                waiting,
             } => {
                 // Owes the application a keyframe request; the queued message only wakes it.
                 let want_keyframe = || {
@@ -420,24 +552,22 @@ impl Pump {
                     let _ = feedback.try_send(Feedback::KeyframeRequest);
                 };
                 let writer = async {
-                    // Set when the network side dropped a frame: wait for a keyframe.
-                    let mut waiting = false;
                     while let Some((frame, queued)) = frames.recv().await {
-                        if waiting && !frame.keyframe {
+                        if *waiting && !frame.keyframe {
                             continue;
                         }
                         if queued.elapsed() > MAX_FRAME_AGE && !frame.keyframe {
-                            waiting = true;
+                            *waiting = true;
                             want_keyframe();
                             continue;
                         }
-                        waiting = false;
+                        *waiting = false;
                         let message = DisplayBody::Frame(proto::DisplayFrame {
                             pts_us: frame.pts_us,
                             keyframe: frame.keyframe,
                             data: frame.data,
                         });
-                        write_display(&mut send, message).await?;
+                        write_display(send, message).await?;
                     }
                     // The application dropped its channel.
                     let _ = send.finish();
@@ -447,7 +577,7 @@ impl Pump {
                     let mut window = Instant::now();
                     let mut count = 0u32;
                     loop {
-                        let Some(message) = read_display(&mut recv).await? else {
+                        let Some(message) = read_display(recv).await? else {
                             return Ok("peer stopped");
                         };
                         match message {
@@ -483,18 +613,23 @@ impl Pump {
                 };
                 tokio::select! { result = writer => result, result = reader => result }
             }
-            Pump::Sink { frames, mut out } => {
+            Pump::Sink {
+                frames,
+                out,
+                monitor,
+            } => {
                 let keyframe = Notify::new();
                 let reader = async {
                     let mut waiting = false;
                     loop {
-                        let Some(message) = read_display(&mut recv).await? else {
+                        let Some(message) = read_display(recv).await? else {
                             return Ok("peer stopped");
                         };
                         let DisplayBody::Frame(frame) = message else {
                             bail!("unexpected display message from host");
                         };
                         ensure!(!frame.data.is_empty(), "empty video frame");
+                        monitor.record(frame.pts_us);
                         if waiting && !frame.keyframe {
                             continue;
                         }
@@ -526,7 +661,7 @@ impl Pump {
                             },
                             _ = keyframe.notified() => DisplayBody::KeyframeRequest(proto::DisplayKeyframeRequest {}),
                         };
-                        write_display(&mut send, message).await?;
+                        write_display(send, message).await?;
                     }
                     let _ = send.finish();
                     Ok::<_, anyhow::Error>("stopped")
@@ -548,10 +683,12 @@ pub(crate) async fn write_display(stream: &mut quinn::SendStream, body: DisplayB
     Ok(())
 }
 
-/// Whether a `read_display` error came from the stream itself (reset, lost connection,
+/// Whether a stream error came from the stream itself (reset, stopped, lost connection,
 /// finished mid-frame) rather than from malformed data.
 pub(crate) fn is_stream_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<std::io::Error>().is_some()
+        || error.downcast_ref::<quinn::WriteError>().is_some()
+        || error.downcast_ref::<quinn::ReadError>().is_some()
 }
 
 /// Reads one display message; `None` when the peer finished the stream cleanly.
@@ -574,6 +711,28 @@ pub(crate) async fn read_display(stream: &mut quinn::RecvStream) -> Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excess_delay_is_the_recent_p90_over_the_best_delay() {
+        let now = Instant::now();
+        let at = |seconds_ago: u64| now - Duration::from_secs(seconds_ago);
+        // An old fast stretch sets the floor; the last seconds arrive 50 ms later.
+        let mut samples: Vec<(Instant, i64)> = (10..20).map(|s| (at(s), 5_000)).collect();
+        samples.extend((0..5).map(|s| (at(s), 55_000)));
+        assert_eq!(excess_ms(samples.iter().copied(), now), Some(50));
+        // Too few recent frames to judge (e.g. a static desktop between keepalives).
+        assert_eq!(excess_ms(samples[..12].iter().copied(), now), None);
+        // A steady path has no excess, whatever the clock offset.
+        let steady: Vec<_> = (0..10).map(|s| (at(s), -3_000_000)).collect();
+        assert_eq!(excess_ms(steady.into_iter(), now), Some(0));
+    }
+
+    #[test]
+    fn bitrate_scales_with_resolution_within_limits() {
+        assert_eq!(bitrate_kbps(1920, 1080, 60), 8709);
+        assert_eq!(bitrate_kbps(640, 480, 30), 4_000);
+        assert_eq!(bitrate_kbps(7680, 4320, 60), 40_000);
+    }
 
     fn request(width: u32, height: u32, max: (u32, u32), refresh: u32) -> DisplayRequestParams {
         DisplayRequestParams {

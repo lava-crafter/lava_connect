@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![deny(unsafe_op_in_unsafe_fn)]
 mod display;
+mod link;
 mod platform;
 mod settings;
 mod theme;
@@ -352,6 +353,22 @@ fn wire_callbacks(ui: &MainWindow, tx: &mpsc::Sender<Intent>, settings: &Rc<RefC
         }));
     });
     let send = tx.clone();
+    app.on_link(move |id, start| {
+        let device_id = id.to_string();
+        let _ = send.send(core(if start {
+            Command::StartLink { device_id }
+        } else {
+            Command::StopLink { device_id }
+        }));
+    });
+    let send = tx.clone();
+    app.on_prefer_direct(move |id, enabled| {
+        let _ = send.send(core(Command::SetPreferDirect {
+            device_id: id.to_string(),
+            enabled,
+        }));
+    });
+    let send = tx.clone();
     app.on_group_action(move |action, name, group_id| {
         let command = match action.as_str() {
             "create" => Command::CreateGroup {
@@ -513,9 +530,11 @@ fn controller(
     stopped: Arc<AtomicBool>,
     mut status: Status,
 ) {
-    let mut displays = display::DisplayManager::new(Arc::new(move |command| {
+    let core_sender: display::CoreSender = Arc::new(move |command| {
         let _ = intents.send(Intent::Core(command));
-    }));
+    });
+    let mut displays = display::DisplayManager::new(core_sender.clone());
+    let mut links = link::LinkManager::new(core_sender);
     let mut paused = false;
     let mut previous: Option<(String, Vec<u8>)> = None;
     while !stopped.load(Ordering::Relaxed) {
@@ -636,6 +655,17 @@ fn controller(
                         Err(error) => status = Status::error(error),
                     }
                 }
+                CoreEvent::LinkRequested { .. } | CoreEvent::LinkReleased { .. } => {
+                    if let CoreEvent::LinkReleased { reason, .. } = &event
+                        && !matches!(reason.as_str(), "stopped" | "idle" | "service stopped")
+                    {
+                        status = Status::error(format!(
+                            "{}: {reason}",
+                            t("Wi-Fi Direct ended", "Wi-Fi 直连已结束")
+                        ));
+                    }
+                    links.handle(&event);
+                }
                 CoreEvent::Error { message } => status = Status::error(message),
                 _ => {}
             }
@@ -663,6 +693,7 @@ fn controller(
         }
     }
     displays.stop_all();
+    links.stop_all();
     core.stop();
     stopped.store(true, Ordering::Relaxed);
     if ui.is_some() {
@@ -798,6 +829,66 @@ fn device_row(d: &lava_core::Device) -> DeviceRow {
         display_supported: d.display_supported,
         display_enabled: d.display_enabled,
         display_state: d.display_state.clone().into(),
+        link: d.link.clone().into(),
+        direct_supported: d.direct_supported,
+        direct_enabled: d.direct_enabled,
+        direct_ready: d.direct_ready,
+        direct_state: d.direct_state.clone().into(),
+        direct_frequency: d.direct_frequency_mhz as i32,
+        prefer_direct: d.prefer_direct,
+        link_reason: link_reason(d).into(),
+    }
+}
+
+/// Why the connection uses its path, after the core chose one (docs/link-selection.md).
+fn link_reason(d: &lava_core::Device) -> String {
+    if d.state != "connected" {
+        return String::new();
+    }
+    let rate = |kbps: u32| format!("{:.1} Mbit/s", f64::from(kbps) / 1000.0);
+    match d.link_reason.as_str() {
+        "lan_sufficient" => format!(
+            "{} ({})",
+            t("Using the LAN: it is fast enough", "使用局域网：速度足够"),
+            rate(d.lan_kbps)
+        ),
+        "lan_slow" => format!(
+            "{} ({}, {} {})",
+            t(
+                "Using Wi-Fi Direct: the LAN was too slow",
+                "使用直连：局域网太慢"
+            ),
+            rate(d.lan_kbps),
+            t("direct", "直连"),
+            rate(d.direct_kbps)
+        ),
+        "direct_not_faster" => t(
+            "Using the LAN: Wi-Fi Direct was not faster",
+            "使用局域网：直连并不更快",
+        )
+        .into(),
+        "direct_unreachable" => t(
+            "Using the LAN: Wi-Fi Direct could not be used here",
+            "使用局域网：这里用不了直连",
+        )
+        .into(),
+        "direct_slow" => t(
+            "Back on the LAN: Wi-Fi Direct slowed down",
+            "已回到局域网：直连变慢了",
+        )
+        .into(),
+        "remembered" => t(
+            "Chosen as last time at this place",
+            "按上次在此处的结果选择",
+        )
+        .into(),
+        "preferred" => t("Using Wi-Fi Direct as set", "按设置使用直连").into(),
+        "timed_out" => t(
+            "Choosing the connection took too long; kept the current one",
+            "选择连接超时，保持当前连接",
+        )
+        .into(),
+        _ => String::new(),
     }
 }
 
@@ -897,6 +988,7 @@ fn arguments() -> Result<(CoreConfig, bool)> {
         listen_port: UiSettings::load().listen_port,
         storage_key: None,
         discovery: true,
+        wifi_direct: link::support(),
     };
     let mut headless = false;
     let mut args = std::env::args().skip(1);

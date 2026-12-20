@@ -18,6 +18,8 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.WifiTethering
+import androidx.compose.material.icons.filled.WifiTetheringOff
 import androidx.compose.material.icons.filled.Workspaces
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -63,6 +65,12 @@ internal fun DeviceDetail(
     onGroupMember: (Boolean) -> Unit,
     onCopy: (String) -> Unit,
     onStartDisplay: () -> Unit = {},
+    /** Turn the Wi-Fi Direct permission for this device on or off. */
+    onDirect: (Boolean) -> Unit = {},
+    /** Start (true) or end (false) a Wi-Fi Direct link now. */
+    onLink: (Boolean) -> Unit = {},
+    /** Use Wi-Fi Direct for the second screen without measuring the LAN first. */
+    onPreferDirect: (Boolean) -> Unit = {},
 ) {
     var confirmUnpair by rememberSaveable(device.id) { mutableStateOf(false) }
     Column(
@@ -170,6 +178,48 @@ internal fun DeviceDetail(
                         onCheckedChange = { onCapability(4, it) },
                     )
                 }
+                if (device.directSupported || device.directEnabled) {
+                    SettingsSwitchItem(
+                        title = stringResource(R.string.device_direct),
+                        description = directDescription(device),
+                        icon = Icons.Filled.WifiTethering,
+                        checked = device.directEnabled,
+                        onCheckedChange = onDirect,
+                    )
+                }
+                if (device.directEnabled) {
+                    SettingsSwitchItem(
+                        title = stringResource(R.string.device_direct_prefer),
+                        description = stringResource(R.string.device_direct_prefer_description),
+                        icon = null,
+                        checked = device.preferDirect,
+                        onCheckedChange = onPreferDirect,
+                    )
+                }
+            }
+            linkReasonText(device)?.let { reason ->
+                Text(
+                    reason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = LavaSpacing.large),
+                )
+            }
+            if (device.directReady) {
+                val linked = device.directState != "idle"
+                OutlinedButton(
+                    onClick = { onLink(!linked) },
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.padding(horizontal = LavaSpacing.large, vertical = LavaSpacing.small),
+                ) {
+                    Icon(
+                        if (linked) Icons.Filled.WifiTetheringOff else Icons.Filled.WifiTethering,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.size(LavaSpacing.small))
+                    Text(stringResource(if (linked) R.string.device_direct_stop else R.string.device_direct_start))
+                }
             }
             if (device.displaySupported && device.displayEnabled) {
                 Column(Modifier.padding(horizontal = LavaSpacing.large)) {
@@ -217,3 +267,49 @@ internal fun DeviceDetail(
         )
     }
 }
+
+@Composable
+private fun directDescription(device: DeviceInfo): String =
+    when {
+        device.directState == "up" && device.directFrequencyMhz > 0 -> {
+            stringResource(R.string.device_direct_up_frequency, device.directFrequencyMhz)
+        }
+
+        device.directState == "up" -> {
+            stringResource(R.string.device_direct_up)
+        }
+
+        device.directState == "standby" -> {
+            stringResource(R.string.device_direct_standby)
+        }
+
+        device.directState == "connecting" -> {
+            stringResource(R.string.device_direct_connecting)
+        }
+
+        device.directEnabled && !device.directReady && device.state == "connected" -> {
+            stringResource(R.string.device_direct_not_ready)
+        }
+
+        else -> {
+            stringResource(R.string.device_direct_description)
+        }
+    }
+
+/** "12.3 Mbit/s" from kbit/s. */
+internal fun rate(kbps: Int): String = String.format(java.util.Locale.ROOT, "%.1f Mbit/s", kbps / 1000.0)
+
+/** Why the connection uses the path it does, after the core chose one (docs/link-selection.md). */
+@Composable
+private fun linkReasonText(device: DeviceInfo): String? =
+    when (device.linkReason) {
+        "lan_sufficient" -> stringResource(R.string.link_reason_lan_sufficient, rate(device.lanKbps))
+        "lan_slow" -> stringResource(R.string.link_reason_lan_slow, rate(device.lanKbps), rate(device.directKbps))
+        "direct_not_faster" -> stringResource(R.string.link_reason_direct_not_faster)
+        "direct_unreachable" -> stringResource(R.string.link_reason_direct_unreachable)
+        "direct_slow" -> stringResource(R.string.link_reason_direct_slow)
+        "remembered" -> stringResource(R.string.link_reason_remembered)
+        "preferred" -> stringResource(R.string.link_reason_preferred)
+        "timed_out" -> stringResource(R.string.link_reason_timed_out)
+        else -> null
+    }.takeIf { device.state == "connected" }
