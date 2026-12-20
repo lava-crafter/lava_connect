@@ -553,6 +553,54 @@ impl Actor {
             }
         });
     }
+    /// Ends path selection rounds that take too long, and starts one when a running second
+    /// screen stops keeping up with its path (docs/link-selection.md).
+    pub(super) fn watch_paths(&mut self) {
+        let expired: Vec<String> = self
+            .selections
+            .iter()
+            .filter(|(_, s)| s.started.elapsed() > select::ROUND_TIMEOUT)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.finish_selection(&id, select::Decision::Stay(LinkReason::TimedOut));
+        }
+        let mut degraded = Vec::new();
+        for (id, session) in &self.sessions {
+            let Some(state) = session.display.as_ref() else {
+                self.degraded_ticks.remove(id);
+                continue;
+            };
+            let Some(monitor) = state
+                .monitor
+                .as_ref()
+                .filter(|_| state.phase == DisplayPhase::Active)
+            else {
+                continue;
+            };
+            let behind = monitor
+                .excess_ms()
+                .is_some_and(|ms| ms > select::DEGRADED_EXCESS_MS)
+                || session.connection.rtt() > select::DEGRADED_RTT;
+            let ticks = self.degraded_ticks.entry(id.clone()).or_default();
+            *ticks = if behind { *ticks + 1 } else { 0 };
+            let settled = |at: Option<&Instant>| at.is_none_or(|at| at.elapsed() > select::SETTLE);
+            if *ticks >= select::DEGRADED_TICKS
+                && !self.selections.contains_key(id)
+                && settled(self.last_round.get(id))
+                && settled(self.last_switch.get(id))
+            {
+                degraded.push((id.clone(), state.demand_kbps));
+            }
+        }
+        for (id, demand) in degraded {
+            self.degraded_ticks.remove(&id);
+            if self.selectable(&id) {
+                tracing::info!("second screen is falling behind; checking the other path");
+                self.begin_selection(&id, demand, true, None);
+            }
+        }
+    }
 }
 
 const FAILED_SAMPLE: Sample = Sample {
