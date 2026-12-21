@@ -13,7 +13,7 @@ QUIC 使用 TLS 1.3、ALPN `lava-connect/1`，两端都必须提供证书并证�
 1. 首帧 Hello，协商协议版本与 text/image capabilities。v1 不接受其他版本。
 2. PairRequest 展示会话绑定六位码；PairConfirm 代表该端用户确认。只确认一端不保存身份、不发送剪贴板。
    UI 确认命令必须携带用户看到的 pairing_code，核心再次比较当前会话，拒绝失效弹窗确认。
-3. 两端确认后持久化信任，互发 Ready（允许的 capabilities）。已信任重连直接交换 Ready。
+3. 两端确认后持久化信任，互发 Ready（允许的 capabilities）。已信任重连直接交换 Ready。`Ready.allowed` 最多 16 个值，接收方丢弃不认识的值、不断开；更早的版本遇到不认识的值会断开，所以发送方仍只把扩展能力发给在 Hello 中公布了它的 peer。
 4. Clipboard 包含 UUID、origin_device_id、MIME、bytes、毫秒时间戳、SHA-256(MIME + NUL + bytes)。接收时校验授权、来源、大小、类型、哈希，拒绝未授权消息并关闭连接。
 5. Ping 保持应用流活性；QUIC 自带保活和空闲超时。未授权/未完成配对会话 120 秒后断开。
 6. 扩展屏（v1 additive）：能力 `DISPLAY_HOST = 3`（Linux）、`DISPLAY_SINK = 4`（Android），每设备默认关闭。Ready.allowed 只向在 Hello 中公布了对应角色的 peer 发送 3/4，因为 v0.1 peer 遇到未知值会断开。平板发 `DisplayRequest`，主机接受时直接打开视频流，首帧 `DisplayOpen` 携带实际宽高、帧率和编码（QUIC 不保证不同流之间的顺序，所以接受参数不走控制流）；拒绝或结束都用 `DisplayStop`。视频流帧 = u32 长度 + protobuf `DisplayMessage`，上限 4 MiB。未授权或不匹配的视频流：最近结束的会话只重置该流，其他情况关闭连接。完整设计见[扩展屏](second-screen.md)。

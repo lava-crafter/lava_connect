@@ -955,14 +955,7 @@ impl Actor {
                 session.close();
             }
             Body::Ready(ready) => {
-                ensure!(
-                    ready.allowed.len() <= 8
-                        && ready
-                            .allowed
-                            .iter()
-                            .all(|c| (1..=4).contains(c) || *c == WIFI_DIRECT),
-                    "invalid permissions"
-                );
+                let allowed = known_grants(ready.allowed)?;
                 ensure!(
                     ready.clipboard_group_ids.len() <= 1,
                     "too many active groups"
@@ -975,7 +968,7 @@ impl Actor {
                     "invalid group negotiation"
                 );
                 session.remote_ready = true;
-                session.remote_allowed = ready.allowed;
+                session.remote_allowed = allowed;
                 session.remote_groups = ready.clipboard_group_ids;
                 session.remote_groups_supported = ready.clipboard_groups_supported;
             }
@@ -1597,8 +1590,22 @@ impl Actor {
     }
 }
 
+/// Capabilities this core understands in a peer's `Ready.allowed`.
+const KNOWN_GRANTS: [i32; 5] = [1, 2, DISPLAY_HOST, DISPLAY_SINK, WIFI_DIRECT];
+/// Most values a peer's `Ready.allowed` may carry.
+const MAX_GRANTS: usize = 16;
+
+/// The grants of a peer's `Ready` that this core understands. Unknown values are dropped rather
+/// than rejected, so a newer peer can add a capability without breaking the connection.
+fn known_grants(mut allowed: Vec<i32>) -> Result<Vec<i32>> {
+    ensure!(allowed.len() <= MAX_GRANTS, "invalid permissions");
+    allowed.retain(|c| KNOWN_GRANTS.contains(c));
+    Ok(allowed)
+}
+
 /// `peer` is the peer's Hello: second-screen and Wi-Fi Direct grants are only sent to peers that
-/// announced the matching capability, because v0.1 peers reject unknown values in `Ready.allowed`.
+/// announced the matching capability: older peers close the connection on values in
+/// `Ready.allowed` they do not know.
 fn ready_for(trust: &TrustStore, id: &str, peer: &proto::DeviceInfo) -> proto::Ready {
     proto::Ready {
         allowed: trust.devices[id]
@@ -1943,6 +1950,16 @@ mod tests {
             ready_for(&trust, "peer", &peer(vec![1, 2, WIFI_DIRECT])).allowed,
             vec![1, 2, WIFI_DIRECT]
         );
+    }
+    #[test]
+    fn unknown_grants_are_dropped_and_too_many_rejected() {
+        let sent = vec![1, 5, 2, 6, DISPLAY_SINK, 99, WIFI_DIRECT, -1, 0];
+        assert_eq!(
+            known_grants(sent).unwrap(),
+            vec![1, 2, DISPLAY_SINK, WIFI_DIRECT]
+        );
+        assert!(known_grants(vec![99; MAX_GRANTS]).unwrap().is_empty());
+        assert!(known_grants(vec![1; MAX_GRANTS + 1]).is_err());
     }
     #[test]
     fn oversized_frame_is_rejected_before_payload_read() {
