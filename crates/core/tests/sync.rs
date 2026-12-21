@@ -56,10 +56,15 @@ impl Node {
         }
     }
     /// Stops the core and starts it again on the same directory and port.
-    fn restart(mut self) -> Self {
+    fn restart(self) -> Self {
+        let data_sync = self.data_sync;
+        self.restart_with(data_sync)
+    }
+    /// Like `restart`, with `data_sync` as the new `CoreConfig.data_sync`.
+    fn restart_with(mut self, data_sync: bool) -> Self {
         let port = self.core.listen_port();
         self.core.stop();
-        Self::start_on(&self.dir, self.name, self.data_sync, port)
+        Self::start_on(&self.dir, self.name, data_sync, port)
     }
     fn id(&self) -> String {
         self.core.snapshot().device_id
@@ -252,4 +257,38 @@ fn data_sync_permission_survives_restart() {
     wait(|| a.connected(&b) && b.connected(&a));
     assert!(a.enabled(&b) && b.enabled(&a));
     wait(|| a.ready(&b) && b.ready(&a));
+}
+
+#[test]
+fn a_grant_stored_with_data_sync_on_can_be_withdrawn_with_it_off() {
+    let dir = test_directory();
+    let a = Node::start(&dir.path().join("a"), "Phone", true);
+    let b = Node::start(&dir.path().join("b"), "Tablet", true);
+    pair(&a, &b);
+    a.allow(&b, true);
+    b.allow(&a, true);
+    wait(|| a.ready(&b) && b.ready(&a));
+
+    // As in `data_sync_permission_survives_restart`: `b` first, so `a` redials a fresh core.
+    let b = b.restart();
+    let a = a.restart_with(false);
+    wait(|| a.connected(&b) && b.connected(&a));
+    // The stored grant is still shown, but a build that does not announce DATA_SYNC is never ready.
+    assert!(a.enabled(&b));
+    stays_not_ready(&a, &b);
+    // Turning it on is refused; turning it off is not.
+    a.allow(&b, true);
+    wait(|| {
+        a.core
+            .snapshot()
+            .error
+            .is_some_and(|e| e.contains("unsupported capability"))
+    });
+    a.allow(&b, false);
+    wait(|| !a.enabled(&b));
+    let store: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("a").join("trusted_devices.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(store["devices"][b.id()].get("data_sync").is_none());
 }

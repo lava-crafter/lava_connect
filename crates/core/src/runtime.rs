@@ -1118,7 +1118,9 @@ impl Actor {
                 ensure!(
                     [1, 2, self.display_role].contains(&capability)
                         || (capability == WIFI_DIRECT && self.link_support.any())
-                        || (capability == DATA_SYNC && self.config.data_sync),
+                        // Turning it off always works, so a grant stored by a build that
+                        // announced DATA_SYNC can still be withdrawn by one that does not.
+                        || (capability == DATA_SYNC && (self.config.data_sync || !enabled)),
                     "unsupported capability"
                 );
                 let trusted = self
