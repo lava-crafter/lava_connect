@@ -34,6 +34,7 @@ mod netinfo;
 mod second_screen;
 mod select;
 mod streams;
+mod sync;
 use clipboard::group_compatible;
 use link::{LinkPhase, LinkSession, LinkState};
 pub use link::{LinkRole, LinkSupport, WIFI_DIRECT};
@@ -41,6 +42,7 @@ use second_screen::{DisplayPhase, DisplayRegistry, DisplayState, peer_display_ro
 use select::{PathKind, Selection};
 pub use select::{Reason as LinkReason, Verdict as LinkVerdict};
 use streams::ExtraStream;
+pub use sync::DATA_SYNC;
 
 const SERVICE_TYPE: &str = "_lava-connect._udp.local.";
 const MAX_PEERS: usize = 16;
@@ -64,6 +66,8 @@ pub struct CoreConfig {
     pub discovery: bool,
     /// What the platform can do to bring up a Wi-Fi Direct link; nothing by default.
     pub wifi_direct: LinkSupport,
+    /// The application can sync data with peers over this core: announce `DATA_SYNC`.
+    pub data_sync: bool,
 }
 
 pub struct CoreHandle {
@@ -470,6 +474,9 @@ impl Actor {
         if link_support.any() {
             capabilities.push(WIFI_DIRECT);
         }
+        if config.data_sync {
+            capabilities.push(DATA_SYNC);
+        }
         let hello = proto::DeviceInfo {
             id: id.clone(),
             name: config.device_name.clone(),
@@ -638,6 +645,9 @@ impl Actor {
                     direct_kbps: 0,
                     lan_wired: false,
                     rtt_ms: 0,
+                    data_sync_supported: false,
+                    data_sync_enabled: trusted.data_sync,
+                    data_sync_ready: false,
                 },
             );
         }
@@ -669,6 +679,9 @@ impl Actor {
                 direct_kbps: 0,
                 lan_wired: false,
                 rtt_ms: 0,
+                data_sync_supported: false,
+                data_sync_enabled: false,
+                data_sync_ready: false,
             });
             device.state = if self.dialing.contains(id) {
                 "connecting"
@@ -742,6 +755,10 @@ impl Actor {
                     // Rounded so the snapshot does not change on every tick.
                     rtt_ms: (session.connection.rtt().as_millis().min(60_000) as u32).div_ceil(5)
                         * 5,
+                    data_sync_supported: self.config.data_sync
+                        && session.info.capabilities.contains(&DATA_SYNC),
+                    data_sync_enabled: trusted.is_some_and(|t| t.data_sync),
+                    data_sync_ready: self.sync_allowed(id, session),
                 },
             );
         }
@@ -896,11 +913,11 @@ impl Actor {
             let old_store = self.trust.clone();
             let new_peer = !self.trust.devices.contains_key(id);
             // Re-pairing keeps what was learned about the peer's paths.
-            let (prefer_direct, places) = self
+            let (prefer_direct, data_sync, places) = self
                 .trust
                 .devices
                 .get(id)
-                .map(|t| (t.prefer_direct, t.places.clone()))
+                .map(|t| (t.prefer_direct, t.data_sync, t.places.clone()))
                 .unwrap_or_default();
             self.trust.devices.insert(
                 id.to_string(),
@@ -910,6 +927,7 @@ impl Actor {
                     allowed,
                     address,
                     prefer_direct,
+                    data_sync,
                     places,
                 },
             );
@@ -927,7 +945,12 @@ impl Actor {
                 session.close();
                 return Err(error);
             }
-            session.send(Body::Ready(ready_for(&self.trust, id, &session.info)))?;
+            session.send(Body::Ready(ready_for(
+                &self.trust,
+                id,
+                &session.info,
+                self.config.data_sync,
+            )))?;
             let session = self.sessions.get_mut(id).unwrap();
             session.pairing = false;
         }
@@ -955,14 +978,7 @@ impl Actor {
                 session.close();
             }
             Body::Ready(ready) => {
-                ensure!(
-                    ready.allowed.len() <= 8
-                        && ready
-                            .allowed
-                            .iter()
-                            .all(|c| (1..=4).contains(c) || *c == WIFI_DIRECT),
-                    "invalid permissions"
-                );
+                let allowed = known_grants(ready.allowed)?;
                 ensure!(
                     ready.clipboard_group_ids.len() <= 1,
                     "too many active groups"
@@ -975,7 +991,7 @@ impl Actor {
                     "invalid group negotiation"
                 );
                 session.remote_ready = true;
-                session.remote_allowed = ready.allowed;
+                session.remote_allowed = allowed;
                 session.remote_groups = ready.clipboard_group_ids;
                 session.remote_groups_supported = ready.clipboard_groups_supported;
             }
@@ -1101,7 +1117,10 @@ impl Actor {
             } => {
                 ensure!(
                     [1, 2, self.display_role].contains(&capability)
-                        || (capability == WIFI_DIRECT && self.link_support.any()),
+                        || (capability == WIFI_DIRECT && self.link_support.any())
+                        // Turning it off always works, so a grant stored by a build that
+                        // announced DATA_SYNC can still be withdrawn by one that does not.
+                        || (capability == DATA_SYNC && (self.config.data_sync || !enabled)),
                     "unsupported capability"
                 );
                 let trusted = self
@@ -1109,13 +1128,18 @@ impl Actor {
                     .devices
                     .get_mut(&device_id)
                     .context("device is not trusted")?;
-                let old = trusted.allowed.clone();
-                trusted.allowed.retain(|v| *v != capability);
-                if enabled {
-                    trusted.allowed.push(capability);
+                let old = trusted.clone();
+                if capability == DATA_SYNC {
+                    // Its own field, not `allowed`: see `TrustedDevice::data_sync`.
+                    trusted.data_sync = enabled;
+                } else {
+                    trusted.allowed.retain(|v| *v != capability);
+                    if enabled {
+                        trusted.allowed.push(capability);
+                    }
                 }
                 if let Err(error) = self.trust.save(&self.config.storage_dir) {
-                    self.trust.devices.get_mut(&device_id).unwrap().allowed = old;
+                    self.trust.devices.insert(device_id, old);
                     return Err(error);
                 }
                 if let Some(session) = self.sessions.get(&device_id) {
@@ -1123,6 +1147,7 @@ impl Actor {
                         &self.trust,
                         &device_id,
                         &session.info,
+                        self.config.data_sync,
                     )))?;
                 }
             }
@@ -1341,7 +1366,12 @@ impl Actor {
                     if let Some(address) = manual {
                         self.remember_address(&id, address)?;
                     }
-                    session.send(Body::Ready(ready_for(&self.trust, &id, &session.info)))?;
+                    session.send(Body::Ready(ready_for(
+                        &self.trust,
+                        &id,
+                        &session.info,
+                        self.config.data_sync,
+                    )))?;
                 }
                 let direct = session.direct;
                 let mut session = *session;
@@ -1597,21 +1627,47 @@ impl Actor {
     }
 }
 
-/// `peer` is the peer's Hello: second-screen and Wi-Fi Direct grants are only sent to peers that
-/// announced the matching capability, because v0.1 peers reject unknown values in `Ready.allowed`.
-fn ready_for(trust: &TrustStore, id: &str, peer: &proto::DeviceInfo) -> proto::Ready {
+/// Capabilities this core understands in a peer's `Ready.allowed`.
+const KNOWN_GRANTS: [i32; 6] = [1, 2, DISPLAY_HOST, DISPLAY_SINK, WIFI_DIRECT, DATA_SYNC];
+/// Most values a peer's `Ready.allowed` may carry.
+const MAX_GRANTS: usize = 16;
+
+/// The grants of a peer's `Ready` that this core understands. Unknown values are dropped rather
+/// than rejected, so a newer peer can add a capability without breaking the connection.
+fn known_grants(mut allowed: Vec<i32>) -> Result<Vec<i32>> {
+    ensure!(allowed.len() <= MAX_GRANTS, "invalid permissions");
+    allowed.retain(|c| KNOWN_GRANTS.contains(c));
+    Ok(allowed)
+}
+
+/// `peer` is the peer's Hello: second-screen, Wi-Fi Direct and data sync grants are only sent
+/// to peers that announced the matching capability: older peers close the connection on values
+/// in `Ready.allowed` they do not know. `data_sync`: this device announces `DATA_SYNC`.
+fn ready_for(
+    trust: &TrustStore,
+    id: &str,
+    peer: &proto::DeviceInfo,
+    data_sync: bool,
+) -> proto::Ready {
+    let trusted = &trust.devices[id];
+    let mut allowed: Vec<i32> = trusted
+        .allowed
+        .iter()
+        .copied()
+        .filter(|c| match *c {
+            DISPLAY_HOST => peer.capabilities.contains(&DISPLAY_SINK),
+            DISPLAY_SINK => peer.capabilities.contains(&DISPLAY_HOST),
+            WIFI_DIRECT => peer.capabilities.contains(&WIFI_DIRECT),
+            // Granted through `TrustedDevice::data_sync` only.
+            DATA_SYNC => false,
+            _ => true,
+        })
+        .collect();
+    if data_sync && trusted.data_sync && peer.capabilities.contains(&DATA_SYNC) {
+        allowed.push(DATA_SYNC);
+    }
     proto::Ready {
-        allowed: trust.devices[id]
-            .allowed
-            .iter()
-            .copied()
-            .filter(|c| match *c {
-                DISPLAY_HOST => peer.capabilities.contains(&DISPLAY_SINK),
-                DISPLAY_SINK => peer.capabilities.contains(&DISPLAY_HOST),
-                WIFI_DIRECT => peer.capabilities.contains(&WIFI_DIRECT),
-                _ => true,
-            })
-            .collect(),
+        allowed,
         clipboard_groups_supported: true,
         clipboard_group_ids: if trust.member(id) {
             vec![trust.active_group_id.clone()]
@@ -1913,6 +1969,7 @@ mod tests {
                 allowed: vec![1, 2, DISPLAY_HOST],
                 address: None,
                 prefer_direct: false,
+                data_sync: false,
                 places: Vec::new(),
             },
         );
@@ -1922,11 +1979,11 @@ mod tests {
         };
         // A v0.1 peer closes the connection on unknown values in Ready.allowed.
         assert_eq!(
-            ready_for(&trust, "peer", &peer(vec![1, 2])).allowed,
+            ready_for(&trust, "peer", &peer(vec![1, 2]), false).allowed,
             vec![1, 2]
         );
         assert_eq!(
-            ready_for(&trust, "peer", &peer(vec![1, 2, DISPLAY_SINK])).allowed,
+            ready_for(&trust, "peer", &peer(vec![1, 2, DISPLAY_SINK]), false).allowed,
             vec![1, 2, DISPLAY_HOST]
         );
         trust
@@ -1936,13 +1993,51 @@ mod tests {
             .allowed
             .push(WIFI_DIRECT);
         assert_eq!(
-            ready_for(&trust, "peer", &peer(vec![1, 2, DISPLAY_SINK])).allowed,
+            ready_for(&trust, "peer", &peer(vec![1, 2, DISPLAY_SINK]), false).allowed,
             vec![1, 2, DISPLAY_HOST]
         );
         assert_eq!(
-            ready_for(&trust, "peer", &peer(vec![1, 2, WIFI_DIRECT])).allowed,
+            ready_for(&trust, "peer", &peer(vec![1, 2, WIFI_DIRECT]), false).allowed,
             vec![1, 2, WIFI_DIRECT]
         );
+        // Data sync: only when this device announces it, the user allowed it for this peer and
+        // the peer announced it.
+        let sync_peer = peer(vec![1, 2, DATA_SYNC]);
+        assert_eq!(
+            ready_for(&trust, "peer", &sync_peer, true).allowed,
+            vec![1, 2]
+        );
+        trust.devices.get_mut("peer").unwrap().data_sync = true;
+        assert_eq!(
+            ready_for(&trust, "peer", &sync_peer, true).allowed,
+            vec![1, 2, DATA_SYNC]
+        );
+        assert_eq!(
+            ready_for(&trust, "peer", &sync_peer, false).allowed,
+            vec![1, 2]
+        );
+        assert_eq!(
+            ready_for(&trust, "peer", &peer(vec![1, 2]), true).allowed,
+            vec![1, 2]
+        );
+        // A DATA_SYNC value in `allowed` (not written by this core) is never sent from there.
+        let trusted = trust.devices.get_mut("peer").unwrap();
+        trusted.data_sync = false;
+        trusted.allowed.push(DATA_SYNC);
+        assert_eq!(
+            ready_for(&trust, "peer", &sync_peer, true).allowed,
+            vec![1, 2]
+        );
+    }
+    #[test]
+    fn unknown_grants_are_dropped_and_too_many_rejected() {
+        let sent = vec![1, 5, 2, 6, DISPLAY_SINK, 99, WIFI_DIRECT, DATA_SYNC, -1, 0];
+        assert_eq!(
+            known_grants(sent).unwrap(),
+            vec![1, 2, DISPLAY_SINK, WIFI_DIRECT, DATA_SYNC]
+        );
+        assert!(known_grants(vec![99; MAX_GRANTS]).unwrap().is_empty());
+        assert!(known_grants(vec![1; MAX_GRANTS + 1]).is_err());
     }
     #[test]
     fn oversized_frame_is_rejected_before_payload_read() {
@@ -1955,6 +2050,7 @@ mod tests {
             storage_key: None,
             discovery: false,
             wifi_direct: Default::default(),
+            data_sync: false,
         })
         .unwrap();
         let identity = Identity::load(&dir.path().join("peer"), None).unwrap();

@@ -197,6 +197,8 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_create
                     host: wifi_direct & 1 != 0,
                     join: wifi_direct & 2 != 0,
                 },
+                // Not until the app can carry data sync streams.
+                data_sync: false,
             };
             let core = CoreHandle::start(config)?;
             let id = NEXT.fetch_add(1, Ordering::Relaxed);

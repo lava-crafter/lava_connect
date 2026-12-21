@@ -39,8 +39,8 @@
 
 - 每台已信任设备单独授权，**默认关闭**，两端都打开才生效。会话条件与扩展屏对称：已信任、都已 Ready、未在配对、双方授权且 Hello 公布过对应能力。
 - 关闭能力、撤销信任、断线立即结束会话，并松开所有按键。
-- **旧版兼容**：现有 core 收到 1–4 以外、或多于 4 个的 `Ready.allowed` 会断开连接（`crates/core/src/runtime.rs` 的 `Body::Ready` 分支）。
-  所以 `ready_for` 只对 Hello 里公布了 5 / 6 的设备发送新能力，同时放宽本端的接收检查。
+- **旧版兼容**：较早的 core 收到不认识的值、或多于 8 个值的 `Ready.allowed` 会断开连接；现在的 core 最多接受 16 个值并丢弃不认识的值（`crates/core/src/runtime.rs` 的 `known_grants`）。
+  所以 `ready_for` 只对 Hello 里公布了 5 / 6 的设备发送新能力，并把 5 / 6 加进 `KNOWN_GRANTS`。
 - 同一台平板正在作为扩展屏时，暂停对它的键鼠控制，避免两者争用同一条屏幕边缘。
 
 ## 协议（v1 additive）

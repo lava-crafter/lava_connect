@@ -13,13 +13,14 @@ QUIC 使用 TLS 1.3、ALPN `lava-connect/1`，两端都必须提供证书并证�
 1. 首帧 Hello，协商协议版本与 text/image capabilities。v1 不接受其他版本。
 2. PairRequest 展示会话绑定六位码；PairConfirm 代表该端用户确认。只确认一端不保存身份、不发送剪贴板。
    UI 确认命令必须携带用户看到的 pairing_code，核心再次比较当前会话，拒绝失效弹窗确认。
-3. 两端确认后持久化信任，互发 Ready（允许的 capabilities）。已信任重连直接交换 Ready。
+3. 两端确认后持久化信任，互发 Ready（允许的 capabilities）。已信任重连直接交换 Ready。`Ready.allowed` 最多 16 个值，接收方丢弃不认识的值、不断开；更早的版本遇到不认识的值会断开，所以发送方仍只把扩展能力发给在 Hello 中公布了它的 peer。
 4. Clipboard 包含 UUID、origin_device_id、MIME、bytes、毫秒时间戳、SHA-256(MIME + NUL + bytes)。接收时校验授权、来源、大小、类型、哈希，拒绝未授权消息并关闭连接。
 5. Ping 保持应用流活性；QUIC 自带保活和空闲超时。未授权/未完成配对会话 120 秒后断开。
 6. 扩展屏（v1 additive）：能力 `DISPLAY_HOST = 3`（Linux）、`DISPLAY_SINK = 4`（Android），每设备默认关闭。Ready.allowed 只向在 Hello 中公布了对应角色的 peer 发送 3/4，因为 v0.1 peer 遇到未知值会断开。平板发 `DisplayRequest`，主机接受时直接打开视频流，首帧 `DisplayOpen` 携带实际宽高、帧率和编码（QUIC 不保证不同流之间的顺序，所以接受参数不走控制流）；拒绝或结束都用 `DisplayStop`。视频流帧 = u32 长度 + protobuf `DisplayMessage`，上限 4 MiB。未授权或不匹配的视频流：最近结束的会话只重置该流，其他情况关闭连接。完整设计见[扩展屏](second-screen.md)。
 
 7. Wi-Fi 直连（v1 additive）：能力 `WIFI_DIRECT = 7`，每设备默认关闭；Hello 新增 `link_roles`（`LINK_HOST` 能建组 / `LINK_JOIN` 能加入）和 `link_token`。`Ready.allowed` 与链路消息只发给 Hello 中公布了 7 的 peer。控制流新增 `LinkPropose`（发起方生成 `DIRECT-xy-…` 网络名和密码，指明谁建组）、`LinkAccept`、`LinkHostReady`（组地址、端口、频率、一次性 token）、`LinkClose`。加入方加入组后向组地址拨号，Hello 带 token；两端凭同一 token 认出这条连接并用它替换原连接（无 token 的连接不能替换直连连接）；过期或不匹配的 token 连接直接关闭。完整设计见 [Wi-Fi 直连](wifi-direct.md)。
 8. 链路选择（v1 additive，只与公布了 7 的 peer 使用）：一台设备可同时有两条连接（主连接 + 另一种路径上的备用连接），两条上来的消息都接受，只在主连接上发送。直连连接建好后先作为备用；`PathSelect{direct}` 让对端把主连接换成指定的那种（对端若还没登记该连接，5 秒内补做）。额外双向流首帧可以是 `DisplayOpen` 或 `ProbeRequest{rate_kbps, duration_ms}`：后者请对端以该速率发送 `ProbeData{sent_us, padding}` 直到时长结束再结束流（速率 ≤ 100 Mbit/s，时长 ≤ 2 s，每连接 2 秒最多一次）。`DisplayOpen.resume` 表示在新连接上继续同一扩展屏会话，首帧为关键帧。Hello 新增 `wired`、`place`（Linux 端：本连接接口是否有线；默认网关 MAC + 子网的 SHA-256 前 16 字节）。详见 [链路选择](link-selection.md)。
+9. 数据同步（v1 additive）：能力 `DATA_SYNC = 8`，表示这台设备上的应用能经 core 与 peer 同步自己的数据；平台在 `CoreConfig.data_sync` 打开后才在 Hello 中公布。每设备默认关闭，用 `SetCapability { capability: 8 }` 开关；允许状态存在信任库该设备的 `data_sync` 字段，不放进 `allowed`（旧版本会把 `allowed` 的每个值都发出去）；旧版本读得了这个字段，但下次写信任库时会丢掉它。本机没公布 8 时仍可关闭（不能打开），以便撤回之前存下的允许。`Ready.allowed` 只在本机公布了 8、本机允许、对端 Hello 也公布了 8 时才带 8；会话中开关会重发 `Ready`。`Device` 新增 `data_sync_supported`（两端都公布了 8）、`data_sync_enabled`（本机允许）、`data_sync_ready`（两端都允许、都公布、对端已连接）。目前只协商，同步的数据流尚未定义。
 
 剪贴板类型：UTF-8 `text/plain`、`image/png`，最大 8 MiB。
 PNG 必须有完整 IHDR/IEND，尺寸限制为 1600 万像素；核心不解码图像像素，平台层负责实际解码。

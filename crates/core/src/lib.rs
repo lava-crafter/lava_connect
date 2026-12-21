@@ -10,7 +10,7 @@ pub use display::{
     bitrate_kbps as display_bitrate_kbps,
 };
 pub use runtime::{
-    CoreConfig, CoreHandle, LinkReason, LinkRole, LinkSupport, LinkVerdict, WIFI_DIRECT,
+    CoreConfig, CoreHandle, DATA_SYNC, LinkReason, LinkRole, LinkSupport, LinkVerdict, WIFI_DIRECT,
 };
 
 pub const DEFAULT_GROUP_ID: &str = "00000000-0000-0000-0000-000000000000";
@@ -86,6 +86,15 @@ pub struct Device {
     /// Round-trip time of the connection in use, in milliseconds.
     #[serde(default)]
     pub rtt_ms: u32,
+    /// This device and the peer both announced data sync (known while connected).
+    #[serde(default)]
+    pub data_sync_supported: bool,
+    /// The local user allows data sync with this peer.
+    #[serde(default)]
+    pub data_sync_enabled: bool,
+    /// Both sides allow it and announced it, and the peer is connected.
+    #[serde(default)]
+    pub data_sync_ready: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

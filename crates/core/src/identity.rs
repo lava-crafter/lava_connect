@@ -118,6 +118,10 @@ pub struct TrustedDevice {
     /// Use Wi-Fi Direct whenever the second screen runs, without measuring the LAN first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prefer_direct: bool,
+    /// The local user allows data sync with this peer (docs/protocol.md). Kept apart from
+    /// `allowed` so that an older version, which sends every value of `allowed`, never sends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub data_sync: bool,
     /// What path selection learned with this peer at each place (docs/link-selection.md),
     /// newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -272,6 +276,7 @@ mod tests {
                     allowed: vec![2],
                     address: None,
                     prefer_direct: false,
+                    data_sync: false,
                     places: Vec::new(),
                 },
             )]))
@@ -292,6 +297,43 @@ mod tests {
         let loaded = TrustStore::load(dir.path()).unwrap();
         assert_eq!(loaded.groups, store.groups);
         assert_eq!(loaded.active_group_id, store.active_group_id);
+    }
+
+    #[test]
+    fn data_sync_permission_is_stored_only_when_on() {
+        let dir = crate::test_directory();
+        let id = "cd".repeat(32);
+        // A store written before the field existed loads with data sync off.
+        let mut store = TrustStore::default();
+        store.devices.insert(
+            id.clone(),
+            TrustedDevice {
+                name: "Peer".into(),
+                platform: "linux".into(),
+                allowed: vec![1, 2],
+                address: None,
+                prefer_direct: false,
+                data_sync: false,
+                places: Vec::new(),
+            },
+        );
+        store.groups[0].members.push(id.clone());
+        store.save(dir.path()).unwrap();
+        let path = dir.path().join("trusted_devices.json");
+        let text = fs::read_to_string(&path).unwrap();
+        // Off is not written, so files of users who never turn it on stay as they were.
+        assert!(!text.contains("data_sync"));
+        assert!(!TrustStore::load(dir.path()).unwrap().devices[&id].data_sync);
+
+        store.devices.get_mut(&id).unwrap().data_sync = true;
+        store.save(dir.path()).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["version"], 2);
+        assert_eq!(value["devices"][&id]["data_sync"], true);
+        assert_eq!(value["devices"][&id]["allowed"], serde_json::json!([1, 2]));
+        let loaded = TrustStore::load(dir.path()).unwrap();
+        assert!(loaded.devices[&id].data_sync);
+        assert_eq!(loaded.devices[&id].allowed, vec![1, 2]);
     }
 
     #[test]
