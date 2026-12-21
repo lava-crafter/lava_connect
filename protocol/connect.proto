@@ -17,6 +17,8 @@ enum Capability {
   // 5 and 6 are planned for keyboard and mouse control (docs/remote-input.md).
   // This device can bring up a Wi-Fi Direct link (docs/wifi-direct.md).
   WIFI_DIRECT = 7;
+  // This device can carry application data sync streams (docs/protocol.md).
+  DATA_SYNC = 8;
 }
 // What this device can do to bring up a Wi-Fi Direct link.
 enum LinkRole {

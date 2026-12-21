@@ -33,7 +33,12 @@ impl Actor {
             if self.trust.devices.contains_key(id) {
                 // Close on failure so the peer cannot retain obsolete grants.
                 if session
-                    .send(Body::Ready(ready_for(&self.trust, id, &session.info)))
+                    .send(Body::Ready(ready_for(
+                        &self.trust,
+                        id,
+                        &session.info,
+                        self.config.data_sync,
+                    )))
                     .is_err()
                 {
                     session.close();
@@ -332,6 +337,7 @@ mod tests {
             storage_key: None,
             discovery: false,
             wifi_direct: Default::default(),
+            data_sync: false,
         };
         let (events, _rx) = mpsc::sync_channel(8);
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -377,6 +383,7 @@ mod tests {
             storage_key: None,
             discovery: false,
             wifi_direct: Default::default(),
+            data_sync: false,
         })
         .unwrap();
         let identity = Identity::load(&dir.path().join("attacker"), None).unwrap();

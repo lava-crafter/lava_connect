@@ -114,6 +114,7 @@ mod tests {
             storage_key: None,
             discovery: false,
             wifi_direct: Default::default(),
+            data_sync: false,
         })
         .unwrap();
         let identity = Identity::load(&dir.path().join("peer"), None).unwrap();

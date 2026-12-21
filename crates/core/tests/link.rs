@@ -52,6 +52,7 @@ impl Node {
             storage_key: None,
             discovery: false,
             wifi_direct,
+            data_sync: false,
         };
         Self {
             core: CoreHandle::start(config).unwrap(),

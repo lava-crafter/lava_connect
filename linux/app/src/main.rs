@@ -989,6 +989,8 @@ fn arguments() -> Result<(CoreConfig, bool)> {
         storage_key: None,
         discovery: true,
         wifi_direct: link::support(),
+        // No application syncs data through the Linux app.
+        data_sync: false,
     };
     let mut headless = false;
     let mut args = std::env::args().skip(1);
