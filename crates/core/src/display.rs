@@ -689,6 +689,7 @@ pub(crate) fn is_stream_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<std::io::Error>().is_some()
         || error.downcast_ref::<quinn::WriteError>().is_some()
         || error.downcast_ref::<quinn::ReadError>().is_some()
+        || error.downcast_ref::<quinn::ReadExactError>().is_some()
 }
 
 /// Reads one display message; `None` when the peer finished the stream cleanly.
