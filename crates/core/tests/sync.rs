@@ -20,6 +20,7 @@ fn test_directory() -> tempfile::TempDir {
     }
     .unwrap()
 }
+#[track_caller]
 fn wait(mut check: impl FnMut() -> bool) {
     let start = Instant::now();
     while !check() {
@@ -119,6 +120,7 @@ impl Node {
 }
 
 /// `a` adds `b` by address (so `a` saves it and redials it) and both users confirm the code.
+#[track_caller]
 fn pair(a: &Node, b: &Node) {
     a.command(Command::AddAddress {
         address: b.address(),
@@ -142,6 +144,7 @@ fn stays_not_ready(a: &Node, b: &Node) {
         thread::sleep(Duration::from_millis(20));
     }
 }
+#[track_caller]
 fn clipboard_arrives(from: &Node, to: &Node, text: &[u8]) {
     to.core.drain_events();
     from.command(Command::SendClipboard {
@@ -306,9 +309,11 @@ const LONG: Duration = Duration::from_secs(10);
 const SHORT: Duration = Duration::from_millis(300);
 
 /// Two paired cores that are ready for data sync. The directory must outlive them.
+#[track_caller]
 fn ready_pair(dir: &Path) -> (Node, Node) {
     ready_nodes(dir, "Phone", "Tablet")
 }
+#[track_caller]
 fn ready_nodes(dir: &Path, a: &'static str, b: &'static str) -> (Node, Node) {
     let a = Node::start(&dir.join("a"), a, true);
     let b = Node::start(&dir.join("b"), b, true);
@@ -318,7 +323,16 @@ fn ready_nodes(dir: &Path, a: &'static str, b: &'static str) -> (Node, Node) {
     wait(|| a.ready(&b) && b.ready(&a));
     (a, b)
 }
+/// Gives a permission back that `node` just withdrew. Waits first until both sides show it as gone:
+/// a channel opened on the strength of the old state is refused.
+#[track_caller]
+fn allow_again(node: &Node, peer: &Node) {
+    wait(|| !node.ready(peer) && !peer.ready(node));
+    node.allow(peer, true);
+    wait(|| node.ready(peer) && peer.ready(node));
+}
 /// The next channel a peer opened to `node`.
+#[track_caller]
 fn incoming(node: &Node) -> SyncChannel {
     let mut taken = None;
     wait(|| {
@@ -333,6 +347,7 @@ fn incoming(node: &Node) -> SyncChannel {
     });
     taken.expect("the announced channel can be taken")
 }
+#[track_caller]
 fn open(from: &Node, to: &Node) -> (SyncChannel, SyncChannel) {
     let near = from.core.open_sync(&to.id()).unwrap();
     let far = incoming(to);
@@ -495,7 +510,8 @@ fn stopping_a_core_disconnects_both_ends() {
         end = near.read(&mut [0u8; 1], LONG);
     }
     assert_eq!(end, Err(gone));
-    assert_eq!(near.write(b"x", LONG), Err(gone));
+    // The two directions close one after the other.
+    wait(|| near.write(b"x", LONG) == Err(gone));
 }
 
 #[test]
@@ -510,8 +526,7 @@ fn withdrawing_the_permission_ends_the_channel_but_not_the_connection() {
         assert_eq!(closes(&near), SyncClose::NotAllowed);
         assert_eq!(closes(&far), SyncClose::NotAllowed);
         clipboard_arrives(&a, &b, format!("from {}", withdraw.name).as_bytes());
-        withdraw.allow(other, true);
-        wait(|| a.ready(&b) && b.ready(&a));
+        allow_again(withdraw, other);
     }
     let (near, far) = open(&a, &b);
     echo(&near, &far);
@@ -711,4 +726,109 @@ fn sync_and_a_second_screen_share_a_connection() {
         assert!(frames >= 50, "only {frames} of 60 frames arrived");
     });
     assert!(received.load(Relaxed) > 1024 * 1024, "sync made progress");
+}
+
+/// The ID of the next channel a peer opened to `node`, without taking it.
+#[track_caller]
+fn announced(node: &Node) -> String {
+    let mut id = None;
+    wait(|| {
+        while let Some(event) = node.core.next_event() {
+            if let CoreEvent::SyncIncoming { channel_id, .. } = event {
+                id = Some(channel_id);
+                return true;
+            }
+        }
+        false
+    });
+    id.unwrap()
+}
+
+#[test]
+fn channels_nobody_took_count_towards_the_limit_after_their_peer_left() {
+    let dir = test_directory();
+    let (a, b) = ready_pair(dir.path());
+    for _ in 0..2 {
+        let near = a.core.open_sync(&b.id()).unwrap();
+        write_all(&near, b"one way");
+        drop(near);
+        announced(&b);
+    }
+    thread::sleep(SHORT);
+    // This side has places again; the peer still holds two channels.
+    let mut third = None;
+    wait(|| {
+        third = a.core.open_sync(&b.id()).ok();
+        third.is_some()
+    });
+    assert_eq!(closes(&third.unwrap()), SyncClose::Busy);
+}
+
+#[test]
+fn a_waiting_channel_is_gone_once_the_permission_is() {
+    let dir = test_directory();
+    let (a, b) = ready_pair(dir.path());
+    for unpair in [false, true] {
+        let near = a.core.open_sync(&b.id()).unwrap();
+        write_all(&near, b"not to be read");
+        drop(near);
+        let id = announced(&b);
+        thread::sleep(SHORT);
+        if unpair {
+            b.command(Command::Unpair { device_id: a.id() });
+            wait(|| b.peer(&a).is_none_or(|d| !d.trusted));
+        } else {
+            b.allow(&a, false);
+            wait(|| !b.enabled(&a));
+        }
+        assert!(b.core.take_sync(&id).is_none());
+        if !unpair {
+            allow_again(&b, &a);
+        }
+    }
+}
+
+#[test]
+fn both_directions_give_the_reason_the_channel_ended() {
+    let dir = test_directory();
+    let (a, b) = ready_pair(dir.path());
+    for _ in 0..10 {
+        let (near, far) = open(&a, &b);
+        echo(&near, &far);
+        b.allow(&a, false);
+        let end = loop {
+            if let Err(error) = near.write(&[1u8; 1024], LONG) {
+                break error;
+            }
+        };
+        assert_eq!(end, SyncError::Closed(SyncClose::NotAllowed));
+        assert_eq!(closes(&near), SyncClose::NotAllowed);
+        allow_again(&b, &a);
+    }
+}
+
+#[test]
+fn opening_a_channel_while_the_peer_starts_pairing_again_keeps_the_connection() {
+    let dir = test_directory();
+    let (a, b) = ready_pair(dir.path());
+    for _ in 0..10 {
+        b.command(Command::Pair { device_id: a.id() });
+        // Until this side has heard of the pairing too.
+        while a.code().is_none() {
+            drop(a.core.open_sync(&b.id()));
+        }
+        thread::sleep(Duration::from_millis(100));
+        for (node, peer) in [(&a, &b), (&b, &a)] {
+            node.command(Command::ConfirmPair {
+                device_id: peer.id(),
+                pairing_code: node.code().expect("still pairing"),
+            });
+        }
+        wait(|| a.ready(&b) && b.ready(&a));
+        for event in b.core.drain_events() {
+            if let CoreEvent::SyncIncoming { channel_id, .. } = event {
+                b.core.take_sync(&channel_id);
+            }
+        }
+    }
 }

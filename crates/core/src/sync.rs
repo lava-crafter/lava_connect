@@ -132,8 +132,10 @@ impl Pipe {
     fn close(&self, reason: SyncClose, discard: bool) {
         self.update(|s| {
             s.closed.get_or_insert(reason);
-            if discard {
+            if discard && !s.data.is_empty() {
                 s.data.clear();
+                // The reader has not reached the end, and now never will.
+                s.ended = false;
             }
         });
     }
@@ -252,10 +254,12 @@ impl Link {
 }
 
 /// One end of a data sync channel. One thread may read while another writes. Dropping it
-/// delivers what was written, then ends the channel.
+/// delivers what was written, for up to 30 s, then ends the channel.
 ///
-/// The end of the peer's bytes does not say that the peer was done: a peer that gave up early may
-/// end its direction the same way. The application's own protocol must tell the two apart.
+/// Written does not mean received: the peer may still refuse the channel (`SyncClose::Busy`) or
+/// stop reading. And the end of the peer's bytes does not say that the peer was done: a peer that
+/// gave up right after opening ends its direction the same way. The application's own protocol
+/// must confirm what arrived.
 pub struct SyncChannel {
     id: String,
     device_id: String,
@@ -306,6 +310,8 @@ impl SyncControl {
 pub(crate) struct SyncTimeouts {
     /// Opening the stream and sending `SyncOpen`.
     pub open: Duration,
+    /// How long the peer may take to read `SyncOpen`; see `SyncPump::run`.
+    pub settle: Duration,
     /// Delivering what was written after the application dropped the channel.
     pub linger: Duration,
     /// Nothing moving in either direction; only collects channels someone forgot to close.
@@ -315,6 +321,7 @@ impl Default for SyncTimeouts {
     fn default() -> Self {
         Self {
             open: Duration::from_secs(10),
+            settle: Duration::from_secs(20),
             linger: Duration::from_secs(30),
             idle: Duration::from_secs(300),
         }
@@ -397,6 +404,7 @@ impl SyncPump {
         opener: bool,
     ) {
         self.touch();
+        let started = Instant::now();
         tokio::select! {
             // The directions are independent: one that ends or fails leaves the other running, so
             // that a peer's last bytes are still read after it stopped listening.
@@ -412,8 +420,11 @@ impl SyncPump {
         let cancelled = *self.link.cancelled.lock().unwrap();
         if let Some(reason) = cancelled {
             // A reset discards what the peer has not read yet, which may be the `SyncOpen` itself;
-            // the peer would count the stream as abandoned. Until it has answered, end normally.
-            if opener && !self.heard.load(Ordering::Relaxed) {
+            // the peer would count the stream as abandoned. Until it has answered or had plenty of
+            // time to read that message, end normally.
+            let unread =
+                !self.heard.load(Ordering::Relaxed) && started.elapsed() < self.timeouts.settle;
+            if opener && unread {
                 let _ = send.finish();
             } else {
                 let _ = send.reset(reason.code().into());
@@ -473,7 +484,10 @@ impl SyncPump {
         let mut buf = vec![0u8; CHUNK_BYTES];
         loop {
             let Some(room) = pipe.room().await else {
-                let _ = recv.stop(SyncClose::Aborted.code().into());
+                // The first stop counts, so it must carry the reason if there is one.
+                let cancelled = *self.link.cancelled.lock().unwrap();
+                let reason = cancelled.unwrap_or(SyncClose::Aborted);
+                let _ = recv.stop(reason.code().into());
                 return;
             };
             let limit = room.min(CHUNK_BYTES);
@@ -579,6 +593,25 @@ mod tests {
     }
 
     #[test]
+    fn discarding_unread_bytes_does_not_look_like_the_end_of_the_stream() {
+        let pipe = Pipe::new();
+        pipe.write(b"unread", SOON).unwrap();
+        pipe.end();
+        pipe.close(SyncClose::NotAllowed, true);
+        let mut buf = [0u8; 10];
+        assert_eq!(
+            pipe.read(&mut buf, SOON),
+            Err(SyncError::Closed(SyncClose::NotAllowed))
+        );
+
+        // An end the reader had reached stays one.
+        let pipe = Pipe::new();
+        pipe.end();
+        pipe.close(SyncClose::NotAllowed, true);
+        assert_eq!(pipe.read(&mut buf, SOON), Ok(0));
+    }
+
+    #[test]
     fn a_dropped_pump_disconnects_the_channel() {
         let (channel, pump, _control) = channel("c".into(), "d".into());
         drop(pump);
@@ -630,6 +663,32 @@ mod tests {
                     matches!(result, Ok(0) | Err(SyncError::Closed(SyncClose::TimedOut))),
                     "{result:?}"
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn a_one_way_transfer_cut_short_does_not_look_complete() {
+        let timeouts = SyncTimeouts {
+            settle: Duration::from_millis(100),
+            linger: Duration::from_millis(300),
+            ..Default::default()
+        };
+        over_quic(timeouts, |one, two| {
+            // The peer has said nothing back.
+            let chunk = vec![0u8; CHUNK_BYTES];
+            while one.write(&chunk, Duration::from_millis(300)).is_ok() {}
+            drop(one);
+            thread::sleep(Duration::from_millis(800));
+            let mut buf = vec![0u8; CHUNK_BYTES];
+            loop {
+                match two.read(&mut buf, LONG) {
+                    Ok(count) => assert_ne!(count, 0, "cut short, not finished"),
+                    Err(error) => {
+                        assert_eq!(error, SyncError::Closed(SyncClose::Aborted));
+                        break;
+                    }
+                }
             }
         });
     }

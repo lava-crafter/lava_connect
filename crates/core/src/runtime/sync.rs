@@ -4,6 +4,7 @@
 //! how many; `crate::sync` moves the bytes, which mean nothing here. See docs/protocol.md.
 use super::*;
 use crate::sync::{self, SyncChannel, SyncClose, SyncControl, SyncPump};
+use std::sync::Weak;
 
 /// Capability: this device can carry data sync streams (per-device grant, off by default).
 pub const DATA_SYNC: i32 = 8;
@@ -14,7 +15,8 @@ const MAX_PER_PEER: usize = 2;
 const MAX_CHANNELS: usize = 8;
 /// How long a channel the peer opened waits for `take_sync`.
 const TAKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the peer's `Ready` may lag behind its `SyncOpen`: they are on different streams.
+/// How long the peer's `Ready` may lag behind its `SyncOpen`: they are on different streams. The
+/// grant known when the stream arrives may be an older one, about to be withdrawn and given again.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Shared by the actor and `CoreHandle`: the channels to take, and how many are in use.
@@ -22,18 +24,25 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) struct SyncRegistry(Arc<Mutex<SyncTable>>);
 #[derive(Default)]
 struct SyncTable {
-    waiting: HashMap<String, SyncChannel>,
+    /// Channels nobody took yet. Each keeps its place in the limits, also after its stream ended:
+    /// it still holds the bytes that arrived.
+    waiting: HashMap<String, (SyncChannel, Arc<Slot>)>,
     /// (device ID, opened by this device) of every channel in use.
     slots: Vec<(String, bool)>,
 }
-/// A channel's place in the limits, given back when its stream has ended.
+/// A channel's place in the limits, given back when its stream has ended and it was taken.
+/// Dropping it locks the table.
 pub(super) struct Slot {
-    registry: SyncRegistry,
+    /// Weak, because the table holds slots itself.
+    table: Weak<Mutex<SyncTable>>,
     key: (String, bool),
 }
 impl Drop for Slot {
     fn drop(&mut self) {
-        let slots = &mut self.registry.0.lock().unwrap().slots;
+        let Some(table) = self.table.upgrade() else {
+            return;
+        };
+        let slots = &mut table.lock().unwrap().slots;
         if let Some(index) = slots.iter().position(|key| *key == self.key) {
             slots.swap_remove(index);
         }
@@ -49,12 +58,14 @@ impl SyncRegistry {
         }
         slots.push(key.clone());
         Some(Slot {
-            registry: self.clone(),
+            table: Arc::downgrade(&self.0),
             key,
         })
     }
     fn take(&self, channel_id: &str) -> Option<SyncChannel> {
-        self.0.lock().unwrap().waiting.remove(channel_id)
+        // The lock is released before the slot is dropped.
+        let taken = self.0.lock().unwrap().waiting.remove(channel_id);
+        taken.map(|(channel, _slot)| channel)
     }
 }
 
@@ -74,8 +85,6 @@ pub(super) struct ActiveSync {
     control: SyncControl,
     task: tokio::task::JoinHandle<()>,
     opened: Instant,
-    /// Both sides were seen to allow it. A peer's `SyncOpen` may overtake its `Ready`.
-    confirmed: bool,
 }
 
 impl CoreHandle {
@@ -161,7 +170,6 @@ impl Actor {
                 control,
                 task,
                 opened: Instant::now(),
-                confirmed: true,
             },
         );
     }
@@ -178,7 +186,9 @@ impl Actor {
             sync::refuse(send, recv, SyncClose::Aborted);
             return Ok(());
         };
-        if session.pairing || !self.trust.devices.contains_key(&id) {
+        // A trusted peer may have sent this before it heard that the user is pairing it again; that
+        // is refused below.
+        if !self.trust.devices.contains_key(&id) {
             session.close();
             bail!("unexpected data sync stream");
         }
@@ -205,8 +215,9 @@ impl Actor {
             return Ok(());
         };
         let connection = session.connection_of(serial).unwrap();
-        let confirmed = self.sync_allowed(&id, session);
         let (channel, pump, control) = sync::channel(channel_id.clone(), id.clone());
+        let slot = Arc::new(slot);
+        let waiting = (channel, slot.clone());
         let task = tokio::spawn(async move {
             let _slot = slot;
             pump.accept(connection, send, recv).await;
@@ -216,7 +227,7 @@ impl Actor {
             .lock()
             .unwrap()
             .waiting
-            .insert(channel_id.clone(), channel);
+            .insert(channel_id.clone(), waiting);
         self.syncs.insert(
             channel_id.clone(),
             ActiveSync {
@@ -225,7 +236,6 @@ impl Actor {
                 control,
                 task,
                 opened: Instant::now(),
-                confirmed,
             },
         );
         self.reliable_event(CoreEvent::SyncIncoming {
@@ -240,6 +250,12 @@ impl Actor {
         let mut syncs = std::mem::take(&mut self.syncs);
         syncs.retain(|channel_id, sync| {
             let waited = sync.opened.elapsed();
+            let trusted = self.trust.devices.get(&sync.device_id);
+            if !trusted.is_some_and(|t| t.data_sync) {
+                // Also what arrived and was not taken yet.
+                sync.control.cancel(SyncClose::NotAllowed);
+                self.sync_registry.take(channel_id);
+            }
             if sync.task.is_finished() {
                 // An untaken channel whose peer has gone may still hold bytes; it waits its time.
                 if waited > TAKE_TIMEOUT {
@@ -263,12 +279,9 @@ impl Actor {
             else {
                 return true;
             };
-            sync.confirmed |= self.sync_allowed(&sync.device_id, session);
-            let allowed = if sync.confirmed {
-                self.sync_allowed(&sync.device_id, session)
-            } else {
-                self.sync_granted(&sync.device_id, session) && waited < CONFIRM_TIMEOUT
-            };
+            // A peer that withdraws the permission also ends the channel itself, at once.
+            let allowed = self.sync_allowed(&sync.device_id, session)
+                || (self.sync_granted(&sync.device_id, session) && waited < CONFIRM_TIMEOUT);
             if !allowed {
                 sync.control.cancel(SyncClose::NotAllowed);
             }
