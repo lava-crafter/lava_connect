@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Data sync channels: an application's own bytes over one QUIC stream, with bounded buffers and
+//! blocking calls. Unlike a display channel nothing is ever dropped: a full buffer makes the
+//! writer wait, on this device and through QUIC flow control on the peer. Who may open one is
+//! decided in `runtime/sync.rs`; the wire format is in docs/protocol.md.
+use crate::display;
+use anyhow::Result;
+use lava_protocol as proto;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Notify;
+
+/// Bytes buffered per direction between the application and the QUIC stream.
+const PIPE_BYTES: usize = 256 * 1024;
+/// Most bytes moved between a pipe and the stream in one step.
+const CHUNK_BYTES: usize = 64 * 1024;
+/// Below the control stream (1) and video (0): sync only uses what those leave.
+const PRIORITY: i32 = -1;
+
+/// Why a channel ended before both directions finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncClose {
+    /// Data sync with this device is not ready (`Device::data_sync_ready`).
+    NotReady,
+    /// One of the two sides does not allow data sync (any more).
+    NotAllowed,
+    /// Too many channels are open.
+    Busy,
+    /// The application on either side refused, dropped or aborted the channel.
+    Aborted,
+    /// Nothing moved for a long time, or the stream could not be opened in time.
+    TimedOut,
+    /// The connection is gone, or the core stopped.
+    Disconnected,
+}
+impl SyncClose {
+    /// The QUIC error code of a reset or stopped stream.
+    fn code(self) -> u32 {
+        match self {
+            Self::Disconnected => 0,
+            Self::NotReady | Self::NotAllowed => 1,
+            Self::Busy => 2,
+            Self::Aborted => 3,
+            Self::TimedOut => 4,
+        }
+    }
+    fn from_code(code: quinn::VarInt) -> Self {
+        match code.into_inner() {
+            1 => Self::NotAllowed,
+            2 => Self::Busy,
+            4 => Self::TimedOut,
+            _ => Self::Aborted,
+        }
+    }
+}
+impl std::fmt::Display for SyncClose {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotReady => "data sync is not ready with this device",
+            Self::NotAllowed => "data sync is not allowed",
+            Self::Busy => "too many data sync channels",
+            Self::Aborted => "the data sync channel was aborted",
+            Self::TimedOut => "the data sync channel timed out",
+            Self::Disconnected => "disconnected",
+        })
+    }
+}
+impl std::error::Error for SyncClose {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncError {
+    /// Nothing could be read or written within the timeout; the channel is still open.
+    Timeout,
+    Closed(SyncClose),
+}
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("timed out"),
+            Self::Closed(reason) => reason.fmt(f),
+        }
+    }
+}
+impl std::error::Error for SyncError {}
+
+/// One direction: a bounded byte queue with a blocking end (the application) and an async end
+/// (the task that moves the stream). Each end has one user at a time.
+struct Pipe {
+    state: Mutex<PipeState>,
+    /// Wakes the blocking end.
+    changed: Condvar,
+    /// Wakes the async end; keeps one permit, so a change before it waits is not missed.
+    notify: Notify,
+}
+#[derive(Default)]
+struct PipeState {
+    data: VecDeque<u8>,
+    /// No more bytes follow those in `data`.
+    ended: bool,
+    closed: Option<SyncClose>,
+}
+/// What the async end finds in a pipe it empties.
+enum Taken {
+    Data(Vec<u8>),
+    Ended,
+    Closed,
+}
+impl Pipe {
+    fn new() -> Self {
+        Self {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            notify: Notify::new(),
+        }
+    }
+    /// Changes the state and wakes both ends.
+    fn update(&self, change: impl FnOnce(&mut PipeState)) {
+        change(&mut self.state.lock().unwrap());
+        self.changed.notify_all();
+        self.notify.notify_one();
+    }
+    fn end(&self) {
+        self.update(|s| s.ended = true);
+    }
+    /// Closes the pipe; the first reason stays. `discard`: also forget the bytes in it.
+    fn close(&self, reason: SyncClose, discard: bool) {
+        self.update(|s| {
+            s.closed.get_or_insert(reason);
+            if discard {
+                s.data.clear();
+            }
+        });
+    }
+    /// Blocks until `ready` returns something or `timeout` passes.
+    fn wait<T>(
+        &self,
+        timeout: Duration,
+        mut ready: impl FnMut(&mut PipeState) -> Option<Result<T, SyncClose>>,
+    ) -> Result<T, SyncError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(result) = ready(&mut state) {
+                drop(state);
+                self.notify.notify_one();
+                return result.map_err(SyncError::Closed);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(SyncError::Timeout);
+            }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+    }
+    fn read(&self, buf: &mut [u8], timeout: Duration) -> Result<usize, SyncError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.wait(timeout, |s| {
+            if !s.data.is_empty() {
+                let count = buf.len().min(s.data.len());
+                for (to, from) in buf.iter_mut().zip(s.data.drain(..count)) {
+                    *to = from;
+                }
+                Some(Ok(count))
+            } else if s.ended {
+                Some(Ok(0))
+            } else {
+                s.closed.map(Err)
+            }
+        })
+    }
+    fn write(&self, data: &[u8], timeout: Duration) -> Result<usize, SyncError> {
+        self.wait(timeout, |s| {
+            if let Some(reason) = s.closed {
+                return Some(Err(reason));
+            }
+            if s.ended {
+                return Some(Err(SyncClose::Aborted));
+            }
+            let count = data.len().min(PIPE_BYTES - s.data.len());
+            if count == 0 && !data.is_empty() {
+                return None;
+            }
+            s.data.extend(&data[..count]);
+            Some(Ok(count))
+        })
+    }
+    /// Async end: waits until `ready` returns something.
+    async fn until<T>(&self, mut ready: impl FnMut(&mut PipeState) -> Option<T>) -> T {
+        loop {
+            // The guard must not live across the await.
+            let found = ready(&mut self.state.lock().unwrap());
+            if let Some(found) = found {
+                self.changed.notify_all();
+                return found;
+            }
+            self.notify.notified().await;
+        }
+    }
+    /// The next bytes to send.
+    async fn take(&self) -> Taken {
+        self.until(|s| {
+            if s.closed.is_some() {
+                Some(Taken::Closed)
+            } else if !s.data.is_empty() {
+                let count = s.data.len().min(CHUNK_BYTES);
+                Some(Taken::Data(s.data.drain(..count).collect()))
+            } else {
+                s.ended.then_some(Taken::Ended)
+            }
+        })
+        .await
+    }
+    /// How many bytes fit, once any do; `None` once closed.
+    async fn room(&self) -> Option<usize> {
+        self.until(|s| match s.closed {
+            Some(_) => Some(None),
+            None => (s.data.len() < PIPE_BYTES).then(|| Some(PIPE_BYTES - s.data.len())),
+        })
+        .await
+    }
+    async fn closed(&self) {
+        self.until(|s| s.closed.map(|_| ())).await
+    }
+}
+
+/// What the application's end, the task moving the stream and the actor share.
+struct Link {
+    /// To the peer.
+    outgoing: Pipe,
+    /// From the peer.
+    incoming: Pipe,
+    cancelled: Mutex<Option<SyncClose>>,
+    cancel: Notify,
+    dropped: Notify,
+}
+impl Link {
+    /// Ends both directions at once; the first reason stays.
+    fn cancel(&self, reason: SyncClose) {
+        self.cancelled.lock().unwrap().get_or_insert(reason);
+        self.outgoing.close(reason, true);
+        self.incoming.close(reason, true);
+        self.cancel.notify_one();
+    }
+}
+
+/// One end of a data sync channel. One thread may read while another writes. Dropping it
+/// delivers what was written, then ends the channel.
+///
+/// The end of the peer's bytes does not say that the peer was done: a peer that gave up early may
+/// end its direction the same way. The application's own protocol must tell the two apart.
+pub struct SyncChannel {
+    id: String,
+    device_id: String,
+    link: Arc<Link>,
+}
+impl SyncChannel {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+    /// Reads what is there, waiting up to `timeout` for the first byte. `Ok(0)`: the peer finished
+    /// its direction.
+    pub fn read(&self, buf: &mut [u8], timeout: Duration) -> Result<usize, SyncError> {
+        self.link.incoming.read(buf, timeout)
+    }
+    /// Queues some of `data`, waiting up to `timeout` for room; returns how much was taken.
+    pub fn write(&self, data: &[u8], timeout: Duration) -> Result<usize, SyncError> {
+        self.link.outgoing.write(data, timeout)
+    }
+    /// Ends this direction after the queued bytes; reading goes on.
+    pub fn finish(&self) {
+        self.link.outgoing.end();
+    }
+    /// Ends both directions at once and discards what is queued (refusal or error).
+    pub fn abort(&self) {
+        self.link.cancel(SyncClose::Aborted);
+    }
+}
+impl Drop for SyncChannel {
+    fn drop(&mut self) {
+        self.link.outgoing.end();
+        self.link.incoming.close(SyncClose::Aborted, true);
+        self.link.dropped.notify_one();
+    }
+}
+
+/// The actor's hold on a channel.
+pub(crate) struct SyncControl(Arc<Link>);
+impl SyncControl {
+    pub(crate) fn cancel(&self, reason: SyncClose) {
+        self.0.cancel(reason);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SyncTimeouts {
+    /// Opening the stream and sending `SyncOpen`.
+    pub open: Duration,
+    /// Delivering what was written after the application dropped the channel.
+    pub linger: Duration,
+    /// Nothing moving in either direction; only collects channels someone forgot to close.
+    pub idle: Duration,
+}
+impl Default for SyncTimeouts {
+    fn default() -> Self {
+        Self {
+            open: Duration::from_secs(10),
+            linger: Duration::from_secs(30),
+            idle: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Moves bytes between a channel and its QUIC stream. Whatever happens to it, also being dropped
+/// unfinished when the core stops, the application's end learns that the channel is over.
+pub(crate) struct SyncPump {
+    link: Arc<Link>,
+    timeouts: SyncTimeouts,
+    activity: Mutex<Instant>,
+    /// A byte of the peer has arrived.
+    heard: AtomicBool,
+}
+impl Drop for SyncPump {
+    fn drop(&mut self) {
+        // Bytes that did arrive, and an end that was reached, stay readable.
+        self.link.outgoing.close(SyncClose::Disconnected, true);
+        self.link.incoming.close(SyncClose::Disconnected, false);
+    }
+}
+
+pub(crate) fn channel(id: String, device_id: String) -> (SyncChannel, SyncPump, SyncControl) {
+    let link = Arc::new(Link {
+        outgoing: Pipe::new(),
+        incoming: Pipe::new(),
+        cancelled: Mutex::default(),
+        cancel: Notify::new(),
+        dropped: Notify::new(),
+    });
+    let pump = SyncPump {
+        link: link.clone(),
+        timeouts: SyncTimeouts::default(),
+        activity: Mutex::new(Instant::now()),
+        heard: AtomicBool::new(false),
+    };
+    let control = SyncControl(link.clone());
+    let channel = SyncChannel {
+        id,
+        device_id,
+        link,
+    };
+    (channel, pump, control)
+}
+
+impl SyncPump {
+    /// Opens the stream for `channel_id` on `connection` and moves it until it ends.
+    pub(crate) async fn open(self, connection: quinn::Connection, channel_id: String) {
+        // Not cut short when the application gives up meanwhile: a stream that ends before its
+        // first message counts as abandoned, and the peer allows only a few of those.
+        let opening = async {
+            let (mut send, recv) = connection.open_bi().await?;
+            let _ = send.set_priority(PRIORITY);
+            let open = proto::SyncOpen { channel_id };
+            display::write_display(&mut send, proto::display_message::Body::SyncOpen(open)).await?;
+            anyhow::Ok((send, recv))
+        };
+        match tokio::time::timeout(self.timeouts.open, opening).await {
+            Ok(Ok((send, recv))) => self.run(connection, send, recv, true).await,
+            Ok(Err(error)) => tracing::debug!(%error, "data sync stream could not be opened"),
+            Err(_) => self.link.cancel(SyncClose::TimedOut),
+        }
+    }
+    /// Moves a stream the peer opened until it ends.
+    pub(crate) async fn accept(
+        self,
+        connection: quinn::Connection,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+    ) {
+        let _ = send.set_priority(PRIORITY);
+        self.run(connection, send, recv, false).await;
+    }
+    async fn run(
+        self,
+        connection: quinn::Connection,
+        mut send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+        opener: bool,
+    ) {
+        self.touch();
+        tokio::select! {
+            // The directions are independent: one that ends or fails leaves the other running, so
+            // that a peer's last bytes are still read after it stopped listening.
+            _ = async { tokio::join!(self.send_all(&mut send), self.receive_all(&mut recv)) } => {}
+            _ = self.link.cancel.notified() => {}
+            _ = connection.closed() => return,
+            _ = self.idle() => self.link.cancel(SyncClose::TimedOut),
+            _ = async {
+                self.link.dropped.notified().await;
+                tokio::time::sleep(self.timeouts.linger).await;
+            } => self.link.cancel(SyncClose::Aborted),
+        }
+        let cancelled = *self.link.cancelled.lock().unwrap();
+        if let Some(reason) = cancelled {
+            // A reset discards what the peer has not read yet, which may be the `SyncOpen` itself;
+            // the peer would count the stream as abandoned. Until it has answered, end normally.
+            if opener && !self.heard.load(Ordering::Relaxed) {
+                let _ = send.finish();
+            } else {
+                let _ = send.reset(reason.code().into());
+            }
+            let _ = recv.stop(reason.code().into());
+        }
+    }
+    fn touch(&self) {
+        *self.activity.lock().unwrap() = Instant::now();
+    }
+    async fn idle(&self) {
+        loop {
+            let deadline = *self.activity.lock().unwrap() + self.timeouts.idle;
+            if deadline <= Instant::now() {
+                return;
+            }
+            tokio::time::sleep_until(deadline.into()).await;
+        }
+    }
+    async fn send_all(&self, send: &mut quinn::SendStream) {
+        let pipe = &self.link.outgoing;
+        let stopped = send.stopped();
+        tokio::pin!(stopped);
+        loop {
+            let taken = tokio::select! {
+                taken = pipe.take() => taken,
+                // Also noticed while there is nothing to send.
+                result = &mut stopped => {
+                    let reason = match result {
+                        Ok(Some(code)) => SyncClose::from_code(code),
+                        _ => SyncClose::Disconnected,
+                    };
+                    return pipe.close(reason, true);
+                }
+            };
+            match taken {
+                Taken::Data(data) => {
+                    if let Err(error) = send.write_all(&data).await {
+                        let reason = match error {
+                            quinn::WriteError::Stopped(code) => SyncClose::from_code(code),
+                            _ => SyncClose::Disconnected,
+                        };
+                        return pipe.close(reason, true);
+                    }
+                    self.touch();
+                }
+                Taken::Ended => {
+                    let _ = send.finish();
+                    return;
+                }
+                Taken::Closed => return,
+            }
+        }
+    }
+    async fn receive_all(&self, recv: &mut quinn::RecvStream) {
+        let pipe = &self.link.incoming;
+        let mut buf = vec![0u8; CHUNK_BYTES];
+        loop {
+            let Some(room) = pipe.room().await else {
+                let _ = recv.stop(SyncClose::Aborted.code().into());
+                return;
+            };
+            let limit = room.min(CHUNK_BYTES);
+            let read = tokio::select! {
+                read = recv.read(&mut buf[..limit]) => read,
+                // The next `room` finds it closed.
+                _ = pipe.closed() => continue,
+            };
+            match read {
+                Ok(Some(count)) => {
+                    self.heard.store(true, Ordering::Relaxed);
+                    self.touch();
+                    pipe.update(|s| {
+                        if s.closed.is_none() {
+                            s.data.extend(&buf[..count]);
+                        }
+                    });
+                }
+                Ok(None) => return pipe.end(),
+                Err(quinn::ReadError::Reset(code)) => {
+                    return pipe.close(SyncClose::from_code(code), false);
+                }
+                Err(_) => return pipe.close(SyncClose::Disconnected, false),
+            }
+        }
+    }
+}
+
+/// Refuses a stream the peer opened.
+pub(crate) fn refuse(mut send: quinn::SendStream, mut recv: quinn::RecvStream, reason: SyncClose) {
+    let _ = send.reset(reason.code().into());
+    let _ = recv.stop(reason.code().into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    const SOON: Duration = Duration::from_millis(50);
+    const LONG: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_full_pipe_makes_the_writer_wait_until_bytes_are_taken() {
+        let pipe = Arc::new(Pipe::new());
+        let data = vec![7u8; PIPE_BYTES + 10];
+        assert_eq!(pipe.write(&data, SOON), Ok(PIPE_BYTES));
+        assert_eq!(pipe.write(&data, SOON), Err(SyncError::Timeout));
+        let writer = {
+            let pipe = pipe.clone();
+            thread::spawn(move || pipe.write(&[1, 2, 3], LONG))
+        };
+        thread::sleep(SOON);
+        let mut buf = [0u8; 100];
+        assert_eq!(pipe.read(&mut buf, SOON), Ok(100));
+        assert_eq!(writer.join().unwrap(), Ok(3));
+    }
+
+    #[test]
+    fn an_ended_pipe_is_read_to_its_end_and_takes_nothing_more() {
+        let pipe = Pipe::new();
+        pipe.write(b"last", SOON).unwrap();
+        pipe.end();
+        assert_eq!(
+            pipe.write(b"more", SOON),
+            Err(SyncError::Closed(SyncClose::Aborted))
+        );
+        let mut buf = [0u8; 10];
+        assert_eq!(pipe.read(&mut buf, SOON), Ok(4));
+        assert_eq!(pipe.read(&mut buf, SOON), Ok(0));
+        // Losing the connection after the end changes nothing for the reader.
+        pipe.close(SyncClose::Disconnected, false);
+        assert_eq!(pipe.read(&mut buf, SOON), Ok(0));
+    }
+
+    #[test]
+    fn closing_wakes_a_waiting_reader_and_writer_with_the_first_reason() {
+        let pipe = Arc::new(Pipe::new());
+        let reader = {
+            let pipe = pipe.clone();
+            thread::spawn(move || pipe.read(&mut [0u8; 1], LONG))
+        };
+        thread::sleep(SOON);
+        pipe.close(SyncClose::NotAllowed, true);
+        pipe.close(SyncClose::Disconnected, true);
+        assert_eq!(
+            reader.join().unwrap(),
+            Err(SyncError::Closed(SyncClose::NotAllowed))
+        );
+
+        let pipe = Arc::new(Pipe::new());
+        pipe.write(&vec![0; PIPE_BYTES], SOON).unwrap();
+        let writer = {
+            let pipe = pipe.clone();
+            thread::spawn(move || pipe.write(&[1], LONG))
+        };
+        thread::sleep(SOON);
+        pipe.close(SyncClose::Busy, true);
+        assert_eq!(
+            writer.join().unwrap(),
+            Err(SyncError::Closed(SyncClose::Busy))
+        );
+    }
+
+    #[test]
+    fn a_dropped_pump_disconnects_the_channel() {
+        let (channel, pump, _control) = channel("c".into(), "d".into());
+        drop(pump);
+        let gone = SyncError::Closed(SyncClose::Disconnected);
+        assert_eq!(channel.read(&mut [0u8; 1], LONG), Err(gone));
+        assert_eq!(channel.write(&[1], LONG), Err(gone));
+    }
+
+    /// Two channel ends over a loopback QUIC stream, with short timeouts.
+    fn over_quic(timeouts: SyncTimeouts, test: impl FnOnce(SyncChannel, SyncChannel)) {
+        let dir = crate::test_directory();
+        let identity =
+            |name: &str| crate::identity::Identity::load(&dir.path().join(name), None).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (one, two, _keep) = runtime.block_on(async {
+            let server = crate::security::endpoint(&identity("server"), 0).unwrap();
+            let client = crate::security::endpoint(&identity("client"), 0).unwrap();
+            let port = server.local_addr().unwrap().port();
+            let connecting = client
+                .connect(([127, 0, 0, 1], port).into(), "lava-connect.local")
+                .unwrap();
+            let (out, incoming) =
+                tokio::join!(connecting, async { server.accept().await.unwrap().await });
+            let (out, incoming) = (out.unwrap(), incoming.unwrap());
+            let (one, mut pump, _) = channel("c".into(), "server".into());
+            pump.timeouts = timeouts;
+            tokio::spawn(pump.open(out.clone(), "c".into()));
+            let (send, mut recv) = incoming.accept_bi().await.unwrap();
+            display::read_display(&mut recv).await.unwrap().unwrap();
+            let (two, mut pump, _) = channel("c".into(), "client".into());
+            pump.timeouts = timeouts;
+            tokio::spawn(pump.accept(incoming.clone(), send, recv));
+            (one, two, (server, client, out, incoming))
+        });
+        test(one, two);
+    }
+
+    #[test]
+    fn an_idle_channel_times_out_on_both_ends() {
+        let timeouts = SyncTimeouts {
+            idle: Duration::from_millis(300),
+            ..Default::default()
+        };
+        over_quic(timeouts, |one, two| {
+            for channel in [&one, &two] {
+                let result = channel.read(&mut [0u8; 1], LONG);
+                // The end that times out second may see the other's end of stream first.
+                assert!(
+                    matches!(result, Ok(0) | Err(SyncError::Closed(SyncClose::TimedOut))),
+                    "{result:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_dropped_channel_gives_up_on_a_peer_that_does_not_read() {
+        let timeouts = SyncTimeouts {
+            linger: Duration::from_millis(300),
+            ..Default::default()
+        };
+        over_quic(timeouts, |one, two| {
+            // The peer has answered, so the end is a reset.
+            two.write(&[1], LONG).unwrap();
+            one.read(&mut [0u8; 1], LONG).unwrap();
+            let chunk = vec![0u8; CHUNK_BYTES];
+            while one.write(&chunk, Duration::from_millis(300)).is_ok() {}
+            drop(one);
+            thread::sleep(Duration::from_millis(800));
+            let mut buf = vec![0u8; CHUNK_BYTES];
+            let end = loop {
+                match two.read(&mut buf, LONG) {
+                    Ok(count) => assert_ne!(count, 0, "cut short, not finished"),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(end, SyncError::Closed(SyncClose::Aborted));
+        });
+    }
+}

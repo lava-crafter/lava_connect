@@ -348,6 +348,7 @@ mod tests {
                 Arc::new(Mutex::new(Snapshot::default())),
                 events,
                 DisplayRegistry::default(),
+                SyncRegistry::default(),
             )
             .unwrap();
             let hash = clipboard_hash("text/plain", b"queued while Android is backgrounded");

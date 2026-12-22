@@ -4,6 +4,7 @@ mod display;
 mod identity;
 mod runtime;
 mod security;
+mod sync;
 pub use display::{
     CODEC_H264, DISPLAY_HOST, DISPLAY_SINK, DisplayChannel, DisplayRequestParams, DisplayRole,
     Feedback, InputEvent, InputKind, RecvError, SendError, VideoFrame,
@@ -12,6 +13,7 @@ pub use display::{
 pub use runtime::{
     CoreConfig, CoreHandle, DATA_SYNC, LinkReason, LinkRole, LinkSupport, LinkVerdict, WIFI_DIRECT,
 };
+pub use sync::{SyncChannel, SyncClose, SyncError};
 
 pub const DEFAULT_GROUP_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// UDP port the apps listen on unless the user picks another one. `0` means a random port.
@@ -166,6 +168,12 @@ pub enum CoreEvent {
         device_id: String,
         link_id: String,
         reason: String,
+    },
+    /// A peer opened a data sync channel; take it with `CoreHandle::take_sync(channel_id)` within
+    /// 30 s.
+    SyncIncoming {
+        device_id: String,
+        channel_id: String,
     },
 }
 
