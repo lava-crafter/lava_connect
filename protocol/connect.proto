@@ -184,7 +184,8 @@ message ProbeData {
   bytes padding = 2;
 }
 // Every additional bidirectional stream carries these messages; the first one says what the
-// stream is for (DisplayOpen or ProbeRequest).
+// stream is for (DisplayOpen, ProbeRequest or SyncOpen). After SyncOpen the stream carries no
+// further messages.
 message DisplayMessage {
   oneof body {
     DisplayOpen open = 1;
@@ -193,5 +194,12 @@ message DisplayMessage {
     DisplayKeyframeRequest keyframe_request = 4;
     ProbeRequest probe_request = 5;
     ProbeData probe_data = 6;
+    SyncOpen sync_open = 7;
   }
+}
+// Opens a data sync channel, only to a peer whose Ready allowed DATA_SYNC. Everything after this
+// message is the application's bytes, unframed, in both directions.
+message SyncOpen {
+  // UUID chosen by the opener.
+  string channel_id = 1;
 }
