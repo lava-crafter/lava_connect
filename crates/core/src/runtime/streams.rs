@@ -165,6 +165,17 @@ mod tests {
             };
             abandon(true).await;
             abandon(false).await;
+            // The same once the victim has read the length and waits for the body.
+            for reset in [true, false] {
+                let (mut video, _) = connection.open_bi().await.unwrap();
+                video.write_u32(40).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if reset {
+                    let _ = video.reset(0u32.into());
+                } else {
+                    let _ = video.finish();
+                }
+            }
             assert!(
                 tokio::time::timeout(Duration::from_millis(1500), connection.closed())
                     .await
