@@ -18,6 +18,8 @@ pub(super) enum ExtraStream {
     Display(proto::DisplayOpen),
     /// The peer asks this device to send for a path measurement (docs/link-selection.md).
     Probe(proto::ProbeRequest),
+    /// The peer opens a data sync channel (docs/protocol.md).
+    Sync(proto::SyncOpen),
 }
 
 impl ExtraStream {
@@ -27,6 +29,7 @@ impl ExtraStream {
         match first {
             proto::display_message::Body::Open(open) => Some(Self::Display(open)),
             proto::display_message::Body::ProbeRequest(request) => Some(Self::Probe(request)),
+            proto::display_message::Body::SyncOpen(open) => Some(Self::Sync(open)),
             _ => None,
         }
     }
@@ -91,6 +94,7 @@ impl Actor {
     ) -> Result<()> {
         match stream {
             ExtraStream::Display(open) => self.display_stream(id, serial, open, send, recv),
+            ExtraStream::Sync(open) => self.sync_stream(id, serial, open, send, recv),
             ExtraStream::Probe(request) => {
                 self.serve_probe(id, serial, request, send, recv);
                 Ok(())

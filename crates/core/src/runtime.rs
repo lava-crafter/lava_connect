@@ -43,6 +43,7 @@ use select::{PathKind, Selection};
 pub use select::{Reason as LinkReason, Verdict as LinkVerdict};
 use streams::ExtraStream;
 pub use sync::DATA_SYNC;
+use sync::{ActiveSync, OpenSync, SyncRegistry};
 
 const SERVICE_TYPE: &str = "_lava-connect._udp.local.";
 const MAX_PEERS: usize = 16;
@@ -70,8 +71,14 @@ pub struct CoreConfig {
     pub data_sync: bool,
 }
 
+/// What the application asks of the actor, in order. Only `Command` is serializable.
+enum Request {
+    Command(Command),
+    OpenSync(Box<OpenSync>),
+}
+
 pub struct CoreHandle {
-    commands: async_mpsc::Sender<Command>,
+    commands: async_mpsc::Sender<Request>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     snapshot: Arc<Mutex<Snapshot>>,
     events: mpsc::Receiver<CoreEvent>,
@@ -79,6 +86,7 @@ pub struct CoreHandle {
     port: u16,
     lock: Option<std::fs::File>,
     displays: DisplayRegistry,
+    syncs: SyncRegistry,
 }
 
 impl CoreHandle {
@@ -114,6 +122,8 @@ impl CoreHandle {
         let (events_tx, events) = mpsc::sync_channel(32);
         let displays = DisplayRegistry::default();
         let actor_displays = displays.clone();
+        let syncs = SyncRegistry::default();
+        let actor_syncs = syncs.clone();
         let (shutdown_tx, shutdown) = tokio::sync::oneshot::channel();
         let (ready_tx, ready) = mpsc::sync_channel(1);
         let shared = snapshot.clone();
@@ -133,6 +143,7 @@ impl CoreHandle {
                             shared.clone(),
                             events_tx.clone(),
                             actor_displays,
+                            actor_syncs,
                         )?;
                         let _ = ready_tx.send(Ok(actor.endpoint.local_addr()?.port()));
                         actor.run(commands, shutdown).await
@@ -159,6 +170,7 @@ impl CoreHandle {
             port,
             lock: Some(lock),
             displays,
+            syncs,
         })
     }
     /// Takes the channel of a display session announced by `CoreEvent::DisplayStarted`.
@@ -168,7 +180,7 @@ impl CoreHandle {
     }
     pub fn command(&self, command: Command) -> Result<()> {
         self.commands
-            .try_send(command)
+            .try_send(Request::Command(command))
             .map_err(|_| anyhow::anyhow!("service is stopped or busy"))
     }
     pub fn snapshot(&self) -> Snapshot {
@@ -196,10 +208,10 @@ impl CoreHandle {
     pub fn connect_address(&self, device_id: String, address: SocketAddr) -> Result<()> {
         // Routed through the same authentication path as discovered addresses.
         self.commands
-            .try_send(Command::ConnectAddress {
+            .try_send(Request::Command(Command::ConnectAddress {
                 device_id,
                 address: address.to_string(),
-            })
+            }))
             .map_err(|_| anyhow::anyhow!("service is stopped or busy"))
     }
 }
@@ -424,6 +436,9 @@ struct Actor {
     /// This device's second-screen capability (`DISPLAY_HOST` or `DISPLAY_SINK`).
     display_role: i32,
     displays: DisplayRegistry,
+    sync_registry: SyncRegistry,
+    /// Data sync channels by channel ID.
+    syncs: HashMap<String, ActiveSync>,
     /// Device ID → display session ID announced to the application and not yet stopped.
     display_owners: HashMap<String, String>,
     /// Recently ended display sessions: a stream for one of them is a race, not an attack.
@@ -460,6 +475,7 @@ impl Actor {
         snapshot: Arc<Mutex<Snapshot>>,
         events: mpsc::SyncSender<CoreEvent>,
         displays: DisplayRegistry,
+        sync_registry: SyncRegistry,
     ) -> Result<Self> {
         let id = identity.id();
         let endpoint = security::endpoint(&identity, config.listen_port)?;
@@ -519,6 +535,8 @@ impl Actor {
             ipv6,
             display_role,
             displays,
+            sync_registry,
+            syncs: HashMap::new(),
             display_owners: HashMap::new(),
             recent_displays: VecDeque::new(),
             pending_events: VecDeque::new(),
@@ -566,7 +584,7 @@ impl Actor {
     }
     async fn run(
         &mut self,
-        mut commands: async_mpsc::Receiver<Command>,
+        mut commands: async_mpsc::Receiver<Request>,
         mut shutdown: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -576,7 +594,7 @@ impl Actor {
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
-                command = commands.recv() => match command { Some(command) => { if let Err(error) = self.command(command) { let fatal = error.is::<PersistenceFailure>(); self.error(error.to_string()); if fatal { break; } } }, None => break },
+                request = commands.recv() => match request { Some(Request::OpenSync(request)) => self.open_sync(*request), Some(Request::Command(command)) => { if let Err(error) = self.command(command) { let fatal = error.is::<PersistenceFailure>(); self.error(error.to_string()); if fatal { break; } } }, None => break },
                 incoming = self.endpoint.accept() => if let Some(incoming) = incoming {
                     if let Ok(permit) = incoming_limit.clone().try_acquire_owned() {
                         let hello = self.hello.clone();
@@ -1203,6 +1221,7 @@ impl Actor {
         }
         self.reconcile_links();
         self.reconcile_displays();
+        self.reconcile_syncs();
         self.refresh();
         Ok(())
     }
@@ -1210,6 +1229,7 @@ impl Actor {
     fn after_network_change(&mut self) {
         self.reconcile_links();
         self.reconcile_displays();
+        self.reconcile_syncs();
         self.refresh();
     }
     /// Moves everything onto the connection of `kind`, if there is one. `notify`: this device
@@ -1246,7 +1266,7 @@ impl Actor {
         self.degraded_ticks.remove(id);
         self.display_follow_connection(id);
     }
-    /// Queues a display or link lifecycle event. It is delivered in order, retried while the
+    /// Queues a display, link or data sync lifecycle event. It is delivered in order, retried while the
     /// application's queue is full rather than dropped.
     fn reliable_event(&mut self, event: CoreEvent) {
         if self.pending_events.len() >= MAX_PENDING_EVENTS {
@@ -1592,6 +1612,7 @@ impl Actor {
         self.watch_paths();
         self.reconcile_links();
         self.reconcile_displays();
+        self.reconcile_syncs();
         let now = Instant::now();
         let reconnect: Vec<_> = self
             .trust

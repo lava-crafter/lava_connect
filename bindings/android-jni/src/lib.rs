@@ -318,6 +318,8 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_events
                         CoreEvent::Error { message } => AndroidEvent::Error { message },
                         // Android only shows a second screen; it never hosts one.
                         CoreEvent::DisplayRequested { .. } => return None,
+                        // Not announced on Android yet (`CoreConfig.data_sync` is off).
+                        CoreEvent::SyncIncoming { .. } => return None,
                         CoreEvent::DisplayStarted {
                             device_id,
                             session_id,

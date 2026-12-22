@@ -17,6 +17,7 @@
 - Wi-Fi 直连第一版（开发中，未真机验收）：已配对设备两端都打开「Wi-Fi 直连」后，可把连接迁到 Wi-Fi Direct，不经过路由器；扩展屏开始前自动迁移，失败回落 LAN。协议新增能力 `WIFI_DIRECT = 7`（默认关闭）、Hello 的 `link_roles` / `link_token` 和 `LinkPropose` / `LinkAccept` / `LinkHostReady` / `LinkClose`。Android 10+ 用 `WifiP2pManager` 按 core 给定的网络名和密码建组；Linux 通过 NetworkManager 以临时连接加入（不改默认路由和 DNS，不抢占正在使用的 Wi-Fi）。
 - 链路选择（开发中，未真机验收）：扩展屏开始前先测量局域网是否够用（按扩展屏码率发 1 秒），不够才建立 Wi-Fi 直连并测量，更好才切换；每个地点的结论记住 7 天；可设为「总是使用直连」；两端显示所选连接的原因和测得的速率。同一设备可同时保持局域网和直连两条连接，直连断开时立即改用局域网；运行中的扩展屏随连接切换继续，不会退出。协议新增 `PathSelect`、`ProbeRequest` / `ProbeData`、`DisplayOpen.resume`、Hello 的 `wired` / `place`，每连接双向流上限 4。
 - 数据同步权限（开发中，两个平台都还不公布）：协议新增能力 `DATA_SYNC = 8`，每设备默认关闭，两端都打开并都公布该能力才就绪；信任库每设备新增可选字段 `data_sync`（仍是 version 2，旧版本能读，没打开过的设备文件不变；但旧版本下次写信任库时会丢掉这个字段，降级再升级后数据同步要重新打开）；`Device` 新增 `data_sync_supported` / `data_sync_enabled` / `data_sync_ready`，`CoreConfig` 新增 `data_sync`。
+- 数据同步通道（开发中，两个平台都还不公布 `DATA_SYNC`，所以用户看不到变化）：`DisplayMessage` 新增 `SyncOpen`，之后整条流是应用的原始字节；core 新增 `CoreHandle::open_sync` / `take_sync`、`SyncChannel` 和 `CoreEvent::SyncIncoming`；每连接双向流上限从 4 提到 8。
 - `Ready.allowed` 中不认识的能力改为忽略而不是断开连接，上限从 8 个值提到 16 个，以后新增能力不再让本版本断线（发送方仍只向公布了该能力的 peer 发送）。
 
 真实设备验收和独立安全审计未完成，不是稳定版发布声明。
