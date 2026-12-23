@@ -5,7 +5,7 @@ use jni::{
     Env, EnvUnowned,
     errors::ErrorPolicy,
     objects::{JByteArray, JByteBuffer, JClass, JString},
-    sys::{jint, jlong, jstring},
+    sys::{jboolean, jint, jlong, jstring},
 };
 use lava_core::{
     Command, CoreConfig, CoreEvent, CoreHandle, DisplayChannel, DisplayRole, InputEvent, InputKind,
@@ -13,6 +13,7 @@ use lava_core::{
 };
 use std::{
     collections::HashMap,
+    os::fd::IntoRawFd,
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
@@ -22,8 +23,13 @@ use std::{
 };
 
 static NEXT: AtomicI64 = AtomicI64::new(1);
-static HANDLES: OnceLock<Mutex<HashMap<i64, CoreHandle>>> = OnceLock::new();
-fn registry() -> &'static Mutex<HashMap<i64, CoreHandle>> {
+struct Core {
+    handle: CoreHandle,
+    /// Channels taken with `syncTake` whose socket has closed since the last `events`.
+    ended_syncs: Arc<Mutex<Vec<String>>>,
+}
+static HANDLES: OnceLock<Mutex<HashMap<i64, Core>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<i64, Core>> {
     HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -161,6 +167,15 @@ enum AndroidEvent {
         link_id: String,
         reason: String,
     },
+    /// A peer opened a data sync channel; `syncTake` within 30 s.
+    SyncIncoming {
+        device_id: String,
+        channel_id: String,
+    },
+    /// The core closed its end of a channel taken with `syncTake`.
+    SyncEnded {
+        channel_id: String,
+    },
 }
 
 #[unsafe(no_mangle)]
@@ -181,6 +196,7 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_create
     key: JString<'local>,
     port: jint,
     wifi_direct: jint,
+    data_sync: jboolean,
 ) -> jlong {
     unowned
         .with_env(|env| -> anyhow::Result<jlong> {
@@ -197,10 +213,12 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_create
                     host: wifi_direct & 1 != 0,
                     join: wifi_direct & 2 != 0,
                 },
-                // Not until the app can carry data sync streams.
-                data_sync: false,
+                data_sync,
             };
-            let core = CoreHandle::start(config)?;
+            let core = Core {
+                handle: CoreHandle::start(config)?,
+                ended_syncs: Arc::default(),
+            };
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             registry()
                 .lock()
@@ -221,7 +239,7 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_stop<'
             // Stopping waits for the core's thread; other calls must not wait for the lock meanwhile.
             let core = registry().lock().ok().and_then(|mut map| map.remove(&id));
             if let Some(mut core) = core {
-                core.stop();
+                core.handle.stop();
             }
             Ok(())
         })
@@ -262,6 +280,7 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_comman
                 .map_err(|_| anyhow::anyhow!("native handle registry poisoned"))?
                 .get(&id)
                 .ok_or_else(|| anyhow::anyhow!("invalid native handle"))?
+                .handle
                 .command(command)?;
             Ok(())
         })
@@ -281,7 +300,7 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_snapsh
             let core = map
                 .get_mut(&id)
                 .ok_or_else(|| anyhow::anyhow!("invalid native handle"))?;
-            let snapshot = core.snapshot();
+            let snapshot = core.handle.snapshot();
             drop(map);
             Ok(output(env, serde_json::to_string(&snapshot)?)?)
         })
@@ -302,13 +321,19 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_events
                 .get(&id)
                 .ok_or_else(|| anyhow::anyhow!("invalid native handle"))?;
             let mut events = Vec::new();
-            while let Some(event) = core.next_event() {
+            while let Some(event) = core.handle.next_event() {
                 let clipboard = matches!(event, CoreEvent::ClipboardReceived { .. });
                 events.push(event);
                 if clipboard || events.len() == 8 {
                     break;
                 }
             }
+            let ended = std::mem::take(
+                &mut *core
+                    .ended_syncs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("sync registry poisoned"))?,
+            );
             drop(map);
             let events: Vec<_> = events
                 .into_iter()
@@ -318,8 +343,13 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_events
                         CoreEvent::Error { message } => AndroidEvent::Error { message },
                         // Android only shows a second screen; it never hosts one.
                         CoreEvent::DisplayRequested { .. } => return None,
-                        // Not announced on Android yet (`CoreConfig.data_sync` is off).
-                        CoreEvent::SyncIncoming { .. } => return None,
+                        CoreEvent::SyncIncoming {
+                            device_id,
+                            channel_id,
+                        } => AndroidEvent::SyncIncoming {
+                            device_id,
+                            channel_id,
+                        },
                         CoreEvent::DisplayStarted {
                             device_id,
                             session_id,
@@ -385,6 +415,11 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_events
                         },
                     })
                 })
+                .chain(
+                    ended
+                        .into_iter()
+                        .map(|channel_id| AndroidEvent::SyncEnded { channel_id }),
+                )
                 .collect();
             Ok(output(env, serde_json::to_string(&events)?)?)
         })
@@ -407,6 +442,7 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_displa
                 .map_err(|_| anyhow::anyhow!("native handle registry poisoned"))?
                 .get(&id)
                 .ok_or_else(|| anyhow::anyhow!("invalid native handle"))?
+                .handle
                 .take_display(&session_id);
             let Some(channel) = channel else {
                 return Ok(0);
@@ -519,6 +555,67 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_displa
             Ok(())
         })
         .resolve::<IllegalState>();
+}
+
+/// Opens a data sync channel to a device. Returns a socket descriptor the caller owns, or -1 when
+/// no channel can be opened now.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_syncOpen<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _: JClass<'local>,
+    id: jlong,
+    device_id: JString<'local>,
+) -> jint {
+    unowned
+        .with_env(|env| -> anyhow::Result<jint> {
+            let device_id = string(env, device_id)?;
+            let channel = registry()
+                .lock()
+                .map_err(|_| anyhow::anyhow!("native handle registry poisoned"))?
+                .get(&id)
+                .ok_or_else(|| anyhow::anyhow!("invalid native handle"))?
+                .handle
+                .open_sync(&device_id);
+            match channel {
+                Ok(channel) => Ok(channel.into_socket(|| {})?.into_raw_fd()),
+                Err(_) => Ok(-1),
+            }
+        })
+        .resolve::<IllegalState>()
+}
+
+/// Takes the channel a `sync_incoming` event announced. Returns a socket descriptor the caller
+/// owns, or -1 if the channel is gone. A `sync_ended` event follows once the core is done with it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_syncTake<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _: JClass<'local>,
+    id: jlong,
+    channel_id: JString<'local>,
+) -> jint {
+    unowned
+        .with_env(|env| -> anyhow::Result<jint> {
+            let channel_id = string(env, channel_id)?;
+            let (channel, ended) = {
+                let map = registry()
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("native handle registry poisoned"))?;
+                let core = map
+                    .get(&id)
+                    .ok_or_else(|| anyhow::anyhow!("invalid native handle"))?;
+                (core.handle.take_sync(&channel_id), core.ended_syncs.clone())
+            };
+            let Some(channel) = channel else {
+                return Ok(-1);
+            };
+            let socket = channel.into_socket(move || {
+                if let Ok(mut ended) = ended.lock() {
+                    ended.push(channel_id);
+                }
+            })?;
+            Ok(socket.into_raw_fd())
+        })
+        .resolve::<IllegalState>()
 }
 
 #[cfg(test)]

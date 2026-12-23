@@ -193,6 +193,8 @@ class ConnectService : Service() {
                             key,
                             port,
                             WifiDirectLink.support(this@ConnectService),
+                            // Not until the app can hand the channels to Lava Note.
+                            dataSync = false,
                         )
                     val native =
                         try {
