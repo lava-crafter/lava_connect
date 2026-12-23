@@ -2789,6 +2789,7 @@ dependencies = [
  "hex",
  "if-addrs",
  "lava-protocol",
+ "libc",
  "mdns-sd",
  "quinn",
  "rand",

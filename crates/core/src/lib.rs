@@ -5,6 +5,7 @@ mod identity;
 mod runtime;
 mod security;
 mod sync;
+mod sync_socket;
 pub use display::{
     CODEC_H264, DISPLAY_HOST, DISPLAY_SINK, DisplayChannel, DisplayRequestParams, DisplayRole,
     Feedback, InputEvent, InputKind, RecvError, SendError, VideoFrame,
