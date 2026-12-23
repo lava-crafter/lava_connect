@@ -218,9 +218,9 @@ pub extern "system" fn Java_com_lavacrafter_connect_nativecore_NativeCore_stop<'
 ) {
     unowned
         .with_env(|_| -> anyhow::Result<()> {
-            if let Ok(mut map) = registry().lock()
-                && let Some(mut core) = map.remove(&id)
-            {
+            // Stopping waits for the core's thread; other calls must not wait for the lock meanwhile.
+            let core = registry().lock().ok().and_then(|mut map| map.remove(&id));
+            if let Some(mut core) = core {
                 core.stop();
             }
             Ok(())
