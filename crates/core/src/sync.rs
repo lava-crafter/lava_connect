@@ -289,6 +289,11 @@ impl SyncChannel {
     pub fn abort(&self) {
         self.link.cancel(SyncClose::Aborted);
     }
+    /// The channel closed before the end of the peer's bytes, so the rest of them never comes.
+    pub(crate) fn cut_short(&self) -> bool {
+        let state = self.link.incoming.state.lock().unwrap();
+        state.closed.is_some() && !state.ended
+    }
 }
 impl Drop for SyncChannel {
     fn drop(&mut self) {
@@ -366,6 +371,21 @@ pub(crate) fn channel(id: String, device_id: String) -> (SyncChannel, SyncPump, 
         link,
     };
     (channel, pump, control)
+}
+
+/// What a peer does, for tests without a connection.
+#[cfg(test)]
+impl SyncPump {
+    /// Bytes from the peer; returns how many fitted within `timeout`.
+    pub(crate) fn arrive(&self, data: &[u8], timeout: Duration) -> usize {
+        self.link.incoming.write(data, timeout).unwrap_or(0)
+    }
+    pub(crate) fn finish_arriving(&self) {
+        self.link.incoming.end();
+    }
+    pub(crate) fn closed(&self) -> Option<SyncClose> {
+        self.link.outgoing.state.lock().unwrap().closed
+    }
 }
 
 impl SyncPump {
