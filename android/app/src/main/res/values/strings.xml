@@ -171,6 +171,9 @@
     <string name="device_direct_standby">Wi-Fi Direct is ready; the LAN is in use</string>
     <string name="device_direct_prefer">Always use Wi-Fi Direct</string>
     <string name="device_direct_prefer_description">For the second screen, without measuring the LAN first</string>
+    <string name="device_lava_note">Allow Lava Note sync</string>
+    <string name="device_lava_note_description">Lava Note on both devices exchanges your notes over this connection</string>
+    <string name="device_lava_note_not_ready">Turn on Allow Lava Note sync on both devices</string>
     <string name="link_reason_lan_sufficient">Using the LAN: it is fast enough (%1$s)</string>
     <string name="link_reason_lan_slow">Using Wi-Fi Direct: the LAN was too slow (%1$s, direct %2$s)</string>
     <string name="link_reason_direct_not_faster">Using the LAN: Wi-Fi Direct was not faster</string>

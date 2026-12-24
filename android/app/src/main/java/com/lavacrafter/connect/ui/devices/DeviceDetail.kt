@@ -17,6 +17,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Monitor
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.filled.WifiTetheringOff
@@ -28,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -71,7 +73,11 @@ internal fun DeviceDetail(
     onLink: (Boolean) -> Unit = {},
     /** Use Wi-Fi Direct for the second screen without measuring the LAN first. */
     onPreferDirect: (Boolean) -> Unit = {},
+    lavaNoteAvailable: Boolean = false,
+    /** Look whether Lava Note can sync; the answer arrives as [lavaNoteAvailable]. */
+    onCheckLavaNote: () -> Unit = {},
 ) {
+    LaunchedEffect(device.id, device.trusted) { if (device.trusted) onCheckLavaNote() }
     var confirmUnpair by rememberSaveable(device.id) { mutableStateOf(false) }
     Column(
         Modifier
@@ -196,6 +202,23 @@ internal fun DeviceDetail(
                         onCheckedChange = onPreferDirect,
                     )
                 }
+                if (showsLavaNoteSync(device, lavaNoteAvailable)) {
+                    SettingsSwitchItem(
+                        title = stringResource(R.string.device_lava_note),
+                        description =
+                            stringResource(
+                                if (device.dataSyncEnabled && !device.dataSyncReady && device.state == "connected") {
+                                    R.string.device_lava_note_not_ready
+                                } else {
+                                    R.string.device_lava_note_description
+                                },
+                            ),
+                        icon = Icons.Filled.Sync,
+                        checked = device.dataSyncEnabled,
+                        // 8 = DATA_SYNC
+                        onCheckedChange = { onCapability(8, it) },
+                    )
+                }
             }
             linkReasonText(device)?.let { reason ->
                 Text(
@@ -267,6 +290,12 @@ internal fun DeviceDetail(
         )
     }
 }
+
+/** Once allowed it can always be withdrawn; otherwise both ends must have something to sync. */
+internal fun showsLavaNoteSync(
+    device: DeviceInfo,
+    lavaNoteAvailable: Boolean,
+): Boolean = device.dataSyncEnabled || (device.dataSyncSupported && lavaNoteAvailable)
 
 @Composable
 private fun directDescription(device: DeviceInfo): String =

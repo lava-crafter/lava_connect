@@ -89,6 +89,8 @@ class ConnectRepository(
 
     fun updateBackgroundRead() = service?.updateBackgroundRead()
 
+    fun checkLavaNote() = service?.checkLavaNote()
+
     fun restart() = service?.restartCore()
 
     fun greeting() =
