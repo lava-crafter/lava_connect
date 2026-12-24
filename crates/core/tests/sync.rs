@@ -765,6 +765,63 @@ fn channels_nobody_took_count_towards_the_limit_after_their_peer_left() {
 }
 
 #[test]
+fn a_taken_channel_counts_towards_the_limit_until_it_is_dropped() {
+    let dir = test_directory();
+    let (a, b) = ready_pair(dir.path());
+    let mut taken = Vec::new();
+    for _ in 0..2 {
+        let (near, far) = open(&a, &b);
+        write_all(&near, b"unread");
+        near.finish();
+        far.finish();
+        assert_eq!(read_to_end(&near), b"");
+        drop(near);
+        taken.push(far);
+    }
+    thread::sleep(SHORT);
+    let refused = a.core.open_sync(&b.id()).unwrap();
+    assert_eq!(closes(&refused), SyncClose::Busy);
+    drop(refused);
+    assert_eq!(read_to_end(&taken[0]), b"unread");
+    taken.pop();
+    thread::sleep(SHORT);
+    let (near, far) = open(&a, &b);
+    echo(&near, &far);
+}
+
+#[test]
+fn a_permission_withdrawn_right_after_opening_does_not_look_like_the_end() {
+    // The peer says nothing back, so the opener cannot reset the stream at once. The peer may also
+    // have finished its own direction, or the opening application may have dropped the channel.
+    for (finished, dropped) in [(false, false), (true, false), (false, true)] {
+        let dir = test_directory();
+        let (a, b) = ready_pair(dir.path());
+        let (near, far) = open(&a, &b);
+        while near.write(&[1u8; 64 * 1024], SHORT).is_ok() {}
+        if finished {
+            far.finish();
+        }
+        let near = (!dropped).then_some(near);
+        a.allow(&b, false);
+        assert_eq!(closes(&far), SyncClose::NotAllowed);
+        drop(near);
+    }
+}
+
+#[test]
+fn what_arrived_whole_stays_when_the_permission_goes() {
+    let dir = test_directory();
+    let (a, b) = ready_pair(dir.path());
+    let (near, far) = open(&a, &b);
+    write_all(&near, b"all of it");
+    near.finish();
+    thread::sleep(SHORT);
+    a.allow(&b, false);
+    thread::sleep(SHORT);
+    assert_eq!(read_to_end(&far), b"all of it");
+}
+
+#[test]
 fn a_waiting_channel_is_gone_once_the_permission_is() {
     let dir = test_directory();
     let (a, b) = ready_pair(dir.path());

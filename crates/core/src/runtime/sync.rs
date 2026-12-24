@@ -24,14 +24,13 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) struct SyncRegistry(Arc<Mutex<SyncTable>>);
 #[derive(Default)]
 struct SyncTable {
-    /// Channels nobody took yet. Each keeps its place in the limits, also after its stream ended:
-    /// it still holds the bytes that arrived.
+    /// Channels nobody took yet.
     waiting: HashMap<String, (SyncChannel, Arc<Slot>)>,
     /// (device ID, opened by this device) of every channel in use.
     slots: Vec<(String, bool)>,
 }
-/// A channel's place in the limits, given back when its stream has ended and it was taken.
-/// Dropping it locks the table.
+/// A channel's place in the limits, given back when its stream has ended and the application dropped
+/// the channel: until then it may hold bytes that arrived. Dropping it locks the table.
 pub(super) struct Slot {
     /// Weak, because the table holds slots itself.
     table: Weak<Mutex<SyncTable>>,
@@ -65,7 +64,10 @@ impl SyncRegistry {
     fn take(&self, channel_id: &str) -> Option<SyncChannel> {
         // The lock is released before the slot is dropped.
         let taken = self.0.lock().unwrap().waiting.remove(channel_id);
-        taken.map(|(channel, _slot)| channel)
+        taken.map(|(mut channel, slot)| {
+            channel.keep(slot);
+            channel
+        })
     }
 }
 
@@ -75,7 +77,7 @@ pub(super) struct OpenSync {
     channel_id: String,
     pump: SyncPump,
     control: SyncControl,
-    slot: Slot,
+    slot: Arc<Slot>,
 }
 /// A channel whose stream is, or was just, in use.
 pub(super) struct ActiveSync {
@@ -104,7 +106,9 @@ impl CoreHandle {
         }
         let slot = self.syncs.reserve(device_id, true).ok_or(SyncClose::Busy)?;
         let channel_id = uuid::Uuid::new_v4().to_string();
-        let (channel, pump, control) = sync::channel(channel_id.clone(), device_id.to_owned());
+        let slot = Arc::new(slot);
+        let (mut channel, pump, control) = sync::channel(channel_id.clone(), device_id.to_owned());
+        channel.keep(slot.clone());
         let request = Request::OpenSync(Box::new(OpenSync {
             device_id: device_id.to_owned(),
             channel_id,
@@ -279,7 +283,7 @@ impl Actor {
             else {
                 return true;
             };
-            // A peer that withdraws the permission also ends the channel itself, at once.
+            // A peer that withdraws the permission also ends the channel itself, at once, and says why.
             let allowed = self.sync_allowed(&sync.device_id, session)
                 || (self.sync_granted(&sync.device_id, session) && waited < CONFIRM_TIMEOUT);
             if !allowed {

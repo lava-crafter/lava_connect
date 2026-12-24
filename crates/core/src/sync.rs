@@ -125,8 +125,13 @@ impl Pipe {
         self.changed.notify_all();
         self.notify.notify_one();
     }
+    /// Does nothing once closed: what was discarded then would pass for all there was.
     fn end(&self) {
-        self.update(|s| s.ended = true);
+        self.update(|s| {
+            if s.closed.is_none() {
+                s.ended = true;
+            }
+        });
     }
     /// Closes the pipe; the first reason stays. `discard`: also forget the bytes in it.
     fn close(&self, reason: SyncClose, discard: bool) {
@@ -264,8 +269,13 @@ pub struct SyncChannel {
     id: String,
     device_id: String,
     link: Arc<Link>,
+    /// The channel's place in the limits: until it is dropped it may hold bytes nobody read.
+    slot: Option<Arc<dyn Send + Sync>>,
 }
 impl SyncChannel {
+    pub(crate) fn keep(&mut self, slot: Arc<dyn Send + Sync>) {
+        self.slot = Some(slot);
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -312,6 +322,8 @@ pub(crate) struct SyncTimeouts {
     pub open: Duration,
     /// How long the peer may take to read `SyncOpen`; see `SyncPump::run`.
     pub settle: Duration,
+    /// How long the peer may still take to read `SyncOpen` once the permission is gone.
+    pub withdraw: Duration,
     /// Delivering what was written after the application dropped the channel.
     pub linger: Duration,
     /// Nothing moving in either direction; only collects channels someone forgot to close.
@@ -322,6 +334,7 @@ impl Default for SyncTimeouts {
         Self {
             open: Duration::from_secs(10),
             settle: Duration::from_secs(20),
+            withdraw: Duration::from_secs(3),
             linger: Duration::from_secs(30),
             idle: Duration::from_secs(300),
         }
@@ -334,7 +347,7 @@ pub(crate) struct SyncPump {
     link: Arc<Link>,
     timeouts: SyncTimeouts,
     activity: Mutex<Instant>,
-    /// A byte of the peer has arrived.
+    /// A byte of the peer has arrived, or the end of its direction.
     heard: AtomicBool,
 }
 impl Drop for SyncPump {
@@ -364,6 +377,7 @@ pub(crate) fn channel(id: String, device_id: String) -> (SyncChannel, SyncPump, 
         id,
         device_id,
         link,
+        slot: None,
     };
     (channel, pump, control)
 }
@@ -425,11 +439,24 @@ impl SyncPump {
             let unread =
                 !self.heard.load(Ordering::Relaxed) && started.elapsed() < self.timeouts.settle;
             if opener && unread {
-                let _ = send.finish();
+                let _ = recv.stop(reason.code().into());
+                if reason != SyncClose::NotAllowed {
+                    let _ = send.finish();
+                    return;
+                }
+                // The user can take the permission back in the middle of a transfer, so that must
+                // not look like its end: a reset it is, only a little later. A peer that has read
+                // the message may stop this direction before that.
+                tokio::select! {
+                    _ = send.stopped() => {}
+                    _ = connection.closed() => return,
+                    _ = tokio::time::sleep(self.timeouts.withdraw) => {}
+                }
+                let _ = send.reset(reason.code().into());
             } else {
                 let _ = send.reset(reason.code().into());
+                let _ = recv.stop(reason.code().into());
             }
-            let _ = recv.stop(reason.code().into());
         }
     }
     fn touch(&self) {
@@ -506,7 +533,11 @@ impl SyncPump {
                         }
                     });
                 }
-                Ok(None) => return pipe.end(),
+                Ok(None) => {
+                    // It read `SyncOpen` if it ended its direction.
+                    self.heard.store(true, Ordering::Relaxed);
+                    return pipe.end();
+                }
                 Err(quinn::ReadError::Reset(code)) => {
                     return pipe.close(SyncClose::from_code(code), false);
                 }
@@ -647,6 +678,16 @@ mod tests {
             (one, two, (server, client, out, incoming))
         });
         test(one, two);
+    }
+
+    #[test]
+    fn an_end_that_arrives_after_a_cancellation_does_not_hide_it() {
+        let pipe = Pipe::new();
+        assert_eq!(pipe.write(b"unread", SOON), Ok(6));
+        pipe.close(SyncClose::NotAllowed, true);
+        pipe.end();
+        let end = pipe.read(&mut [0u8; 8], SOON);
+        assert_eq!(end, Err(SyncError::Closed(SyncClose::NotAllowed)));
     }
 
     #[test]
