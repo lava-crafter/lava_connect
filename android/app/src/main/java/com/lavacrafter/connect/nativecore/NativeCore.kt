@@ -13,6 +13,8 @@ object NativeCore {
         port: Int,
         /** `WifiDirectLink.HOST` / `JOIN` bits. */
         wifiDirect: Int,
+        /** Whether to announce data sync to peers. */
+        dataSync: Boolean,
     ): Long
 
     external fun stop(handle: Long)
@@ -52,4 +54,23 @@ object NativeCore {
     external fun displayRequestKeyframe(display: Long)
 
     external fun displayClose(display: Long)
+
+    /**
+     * Opens a data sync channel to a device. Returns a socket descriptor the caller owns, or -1 when
+     * none can be opened now. Shutting it down for writing ends that direction; closing it ends the channel.
+     */
+    external fun syncOpen(
+        handle: Long,
+        deviceId: String,
+    ): Int
+
+    /**
+     * Takes the channel a `sync_incoming` event announced, within 30 s of it. Returns a socket
+     * descriptor the caller owns, or -1 if the channel is gone. The event `sync_ended` follows once
+     * the core has closed its end.
+     */
+    external fun syncTake(
+        handle: Long,
+        channelId: String,
+    ): Int
 }

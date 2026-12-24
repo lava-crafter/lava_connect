@@ -6,7 +6,14 @@ use lava_core::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    io::{Read, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -888,4 +895,171 @@ fn opening_a_channel_while_the_peer_starts_pairing_again_keeps_the_connection() 
             }
         }
     }
+}
+
+/// A channel with both ends connected to sockets, and how many of the two have ended.
+fn open_sockets(a: &Node, b: &Node) -> (UnixStream, UnixStream, Arc<AtomicUsize>) {
+    let (near, far) = open(a, b);
+    let ended = Arc::new(AtomicUsize::new(0));
+    let socket = |channel: SyncChannel| {
+        let ended = ended.clone();
+        let socket = channel
+            .into_socket(move || {
+                ended.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        socket.set_read_timeout(Some(LONG)).unwrap();
+        socket.set_write_timeout(Some(LONG)).unwrap();
+        socket
+    };
+    (socket(near), socket(far), ended)
+}
+fn socket_echo(near: &UnixStream, far: &UnixStream) {
+    for (mut from, mut to) in [(near, far), (far, near)] {
+        from.write_all(b"hello").unwrap();
+        let mut buf = [0u8; 5];
+        to.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+    }
+}
+fn read_all(mut socket: &UnixStream) -> Vec<u8> {
+    let mut all = Vec::new();
+    socket.read_to_end(&mut all).unwrap();
+    all
+}
+
+#[test]
+fn sockets_carry_both_directions_at_once() {
+    const TOTAL: usize = 20 * 1024 * 1024;
+    let dir = test_directory();
+    let (a, b) = ready_pair(dir.path());
+    let (near, far, ended) = open_sockets(&a, &b);
+    let data = |seed: usize| -> Vec<u8> {
+        (0..TOTAL)
+            .map(|i| (i * 31 + i / 977 + seed) as u8)
+            .collect()
+    };
+    let (there, back) = (data(1), data(2));
+    thread::scope(|scope| {
+        for (mut socket, bytes) in [(&near, &there), (&far, &back)] {
+            scope.spawn(move || {
+                socket.write_all(bytes).unwrap();
+                socket.shutdown(Shutdown::Write).unwrap();
+            });
+        }
+        let reader = scope.spawn(|| read_all(&far) == there);
+        assert!(read_all(&near) == back);
+        assert!(reader.join().unwrap());
+    });
+    // Both directions finished, so both ends are done although the applications keep theirs open.
+    wait(|| ended.load(Ordering::SeqCst) == 2);
+}
+
+#[test]
+fn a_socket_shut_down_for_writing_still_reads_the_answer() {
+    let dir = test_directory();
+    let (a, b) = ready_pair(dir.path());
+    let (mut near, mut far, ended) = open_sockets(&a, &b);
+    near.write_all(b"question").unwrap();
+    near.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(read_all(&far), b"question");
+    // Longer than the bridge takes to look for a hangup.
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(ended.load(Ordering::SeqCst), 0);
+    far.write_all(b"answer").unwrap();
+    drop(far);
+    assert_eq!(read_all(&near), b"answer");
+    drop(near);
+    wait(|| ended.load(Ordering::SeqCst) == 2);
+}
+
+#[test]
+fn what_was_written_before_a_socket_closed_arrives() {
+    let dir = test_directory();
+    let (a, b) = ready_pair(dir.path());
+    let last = vec![9u8; 300_000];
+    for unread in [false, true] {
+        let (mut near, mut far, ended) = open_sockets(&a, &b);
+        socket_echo(&near, &far);
+        if unread {
+            far.write_all(b"never read").unwrap();
+            thread::sleep(Duration::from_millis(200));
+        }
+        near.write_all(&last).unwrap();
+        drop(near);
+        assert_eq!(read_all(&far), last);
+        drop(far);
+        wait(|| ended.load(Ordering::SeqCst) == 2);
+    }
+}
+
+#[test]
+fn closing_a_silent_socket_frees_the_channel() {
+    let dir = test_directory();
+    let (a, b) = ready_pair(dir.path());
+    let (near, far, ended) = open_sockets(&a, &b);
+    // The peer has sent nothing and never closes; only the hangup tells.
+    let closed = Instant::now();
+    drop(near);
+    wait(|| ended.load(Ordering::SeqCst) >= 1);
+    assert!(closed.elapsed() < Duration::from_secs(3));
+    assert_eq!(read_all(&far), b"");
+    drop(far);
+    wait(|| ended.load(Ordering::SeqCst) == 2);
+    // More often than there are places for channels.
+    for _ in 0..12 {
+        let (near, far, ended) = open_sockets(&a, &b);
+        socket_echo(&near, &far);
+        drop((near, far));
+        wait(|| ended.load(Ordering::SeqCst) == 2);
+    }
+    assert!(a.connected(&b) && b.connected(&a));
+}
+
+#[test]
+fn a_socket_nobody_reads_makes_the_writer_wait() {
+    let dir = test_directory();
+    let (a, b) = ready_pair(dir.path());
+    let (mut near, far, _) = open_sockets(&a, &b);
+    near.set_write_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let chunk = vec![5u8; 64 * 1024];
+    let mut sent = 0;
+    loop {
+        match near.write(&chunk) {
+            Ok(count) => sent += count,
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                break;
+            }
+        }
+        assert!(sent < 8 * 1024 * 1024, "nothing bounds what is queued");
+    }
+    near.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(read_all(&far).len(), sent);
+}
+
+#[test]
+fn a_channel_that_closes_closes_its_sockets() {
+    let dir = test_directory();
+    let (a, mut b) = ready_pair(dir.path());
+    let fails = |mut socket: &UnixStream| {
+        assert_eq!(read_all(socket), b"");
+        // An error, not a signal that ends the process.
+        wait(|| matches!(socket.write(b"x"), Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe));
+    };
+    let (near, far, ended) = open_sockets(&a, &b);
+    socket_echo(&near, &far);
+    a.allow(&b, false);
+    fails(&near);
+    fails(&far);
+    wait(|| ended.load(Ordering::SeqCst) == 2);
+    allow_again(&a, &b);
+    let (near, far, ended) = open_sockets(&a, &b);
+    socket_echo(&near, &far);
+    b.core.stop();
+    fails(&far);
+    // The other core may only notice through QUIC's idle timeout; its application can leave earlier.
+    drop(near);
+    wait(|| ended.load(Ordering::SeqCst) == 2);
 }
