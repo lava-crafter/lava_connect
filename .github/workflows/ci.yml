@@ -35,6 +35,10 @@ jobs:
           targets: aarch64-linux-android
       - run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;30.0.16248370'
       - run: cargo install cargo-ndk --version 4.1.2 --locked
+      # The sync contract with Lava Note, built from source next to this repository.
+      - run: |
+          git clone https://github.com/Eric-1029/lava_plugin_api ../lava_plugin_api
+          git -C ../lava_plugin_api checkout --detach 618150f
       - run: bash scripts/build-android.sh
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
