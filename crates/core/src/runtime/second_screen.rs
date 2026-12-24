@@ -174,7 +174,7 @@ impl Actor {
             .get(id)
             .is_some_and(|t| t.allowed.contains(&self.display_role))
             && session.remote_ready
-            && !session.pairing
+            && session.pairing.is_none()
             && session.info.capabilities.contains(&peer)
             && session.remote_allowed.contains(&peer)
     }

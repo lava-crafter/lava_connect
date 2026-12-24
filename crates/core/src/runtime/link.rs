@@ -114,7 +114,7 @@ impl Actor {
             .get(id)
             .is_some_and(|t| t.allowed.contains(&WIFI_DIRECT))
             && session.remote_ready
-            && !session.pairing
+            && session.pairing.is_none()
             && session.info.capabilities.contains(&WIFI_DIRECT)
             && session.remote_allowed.contains(&WIFI_DIRECT)
             && self.link_role(id, session).is_some()

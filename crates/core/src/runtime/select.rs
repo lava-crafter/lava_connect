@@ -526,7 +526,7 @@ impl Actor {
                     .is_none_or(|at| at.elapsed() >= MIN_PROBE_INTERVAL);
                 let ok = fresh
                     && s.remote_ready
-                    && !s.pairing
+                    && s.pairing.is_none()
                     && self.link_support.any()
                     && self.trust.devices.contains_key(&id)
                     && (1..=MAX_PROBE_KBPS).contains(&request.rate_kbps)

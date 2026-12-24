@@ -161,20 +161,12 @@ fn bind(port: u16) -> io::Result<UdpSocket> {
     }
 }
 
-pub fn pairing_code(connection: &quinn::Connection, local: &str, remote: &str) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    let mut exporter = [0u8; 32];
+/// A value only the two ends of this TLS session know. It does not cover the client certificate,
+/// so on its own it must not decide a pairing code (see `runtime/pairing.rs`).
+pub fn session_binding(connection: &quinn::Connection) -> Result<[u8; 32]> {
+    let mut binding = [0u8; 32];
     connection
-        .export_keying_material(&mut exporter, b"lava-connect pairing v1", b"")
+        .export_keying_material(&mut binding, b"lava-connect pairing v2", b"")
         .map_err(|_| anyhow::anyhow!("TLS exporter unavailable"))?;
-    let mut ids = [local, remote];
-    ids.sort();
-    let mut digest = Sha256::new();
-    digest.update(exporter);
-    for id in ids {
-        digest.update(id);
-    }
-    let hash = digest.finalize();
-    let number = u32::from_be_bytes(hash[..4].try_into()?) % 1_000_000;
-    Ok(format!("{:03} {:03}", number / 1000, number % 1000))
+    Ok(binding)
 }

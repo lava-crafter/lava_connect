@@ -11,7 +11,7 @@ QUIC 使用 TLS 1.3、ALPN `lava-connect/1`，两端都必须提供证书并证�
 控制流帧 = 网络字节序 u32 长度 + protobuf Envelope；长度上限 8 MiB + 4096。长度先验证后分配。
 
 1. 首帧 Hello，协商协议版本与 text/image capabilities。v1 不接受其他版本。
-2. PairRequest 展示会话绑定六位码；PairConfirm 代表该端用户确认。只确认一端不保存身份、不发送剪贴板。
+2. PairRequest 开始配对，双方交换随机数后展示会话绑定六位码（见文末“配对码”）；PairConfirm 代表该端用户确认。只确认一端不保存身份、不发送剪贴板。
    UI 确认命令必须携带用户看到的 pairing_code，核心再次比较当前会话，拒绝失效弹窗确认。
 3. 两端确认后持久化信任，互发 Ready（允许的 capabilities）。已信任重连直接交换 Ready。`Ready.allowed` 最多 16 个值，接收方丢弃不认识的值、不断开；更早的版本遇到不认识的值会断开，所以发送方仍只把扩展能力发给在 Hello 中公布了它的 peer。
 4. Clipboard 包含 UUID、origin_device_id、MIME、bytes、毫秒时间戳、SHA-256(MIME + NUL + bytes)。接收时校验授权、来源、大小、类型、哈希，拒绝未授权消息并关闭连接。
@@ -30,4 +30,12 @@ PNG 必须有完整 IHDR/IEND，尺寸限制为 1600 万像素；核心不解码
 平台实际写入前提交 MarkClipboardApplied 刷新该 hash 的抑制窗口；Android 收到后直接尝试后台写入，抛出异常则保留最新内容，回前台重试时再次刷新窗口。已有 PNG 不重新编码，保留同一 hash。
 远端内容不被转发给第三台设备。payload 不会进入日志。
 
-配对码：TLS exporter（label `lava-connect pairing v1`）与排序后的双方证书指纹一起 SHA-256，前 32 位模 1,000,000，格式 `123 456`。与当前 TLS 会话绑定，可阻止中间人向两端显示同一码（用户仍需真实比较）。
+配对码（v2）：双方各出一个 32 字节随机数，指纹较小的一方先承诺、后公开，中间人因此无法先看到码再调整自己的输入。
+
+1. 任一方发起时发 `PairRequest`。指纹较小的一方在其中带承诺 `commitment = SHA-256("lava-connect pairing commitment v2" ‖ binding ‖ 自己的指纹 ‖ 随机数)`；另一方发的 `commitment` 为空。指纹较小的一方收到空的请求时，也用带承诺的 `PairRequest` 回应。
+2. 指纹较大的一方收到承诺后发 `PairNonce`（自己的随机数）。
+3. 指纹较小的一方收到后算出码，再发 `PairNonce` 公开自己的随机数；对方核对承诺后算出同一个码。承诺对不上、重复或长度不对都关闭连接。码算出之前的 `PairConfirm` 无效。
+
+`binding` 是 TLS exporter（label `lava-connect pairing v2`，32 字节）。码 = SHA-256(`"lava-connect pairing code v2"` ‖ binding ‖ 排序后的双方指纹 ‖ 承诺方随机数 ‖ 另一方随机数) 的前 32 位模 1,000,000，格式 `123 456`。exporter 不覆盖客户端证书，所以不能只靠它：v1 的码只由 exporter 和指纹得出，中间人可以反复改自己的证书，直到两端的码相同。
+
+现在中间人每次尝试只有百万分之一的机会，用户仍需真实比较。为了不让它靠反复重连碰运气，未信任设备发起的配对每 120 秒最多接受 8 次；本机用户发起的不限。Hello 的 `pairing_nonces` 表示支持 v2；对没有公布它的 peer 拒绝配对，不退回 v1，否则中间人可以要求降级。已配对的旧版本照常重连。

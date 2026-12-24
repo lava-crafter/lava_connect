@@ -143,7 +143,7 @@ impl Actor {
                 .get(id)
                 .is_some_and(|t| t.allowed.contains(&capability))
                 && session.remote_ready
-                && !session.pairing
+                && session.pairing.is_none()
                 && session.info.capabilities.contains(&capability)
                 && session.remote_allowed.contains(&capability)
                 && self.trust.member(id)
@@ -180,7 +180,7 @@ impl Actor {
                 .get(id)
                 .is_some_and(|t| t.allowed.contains(&capability))
                 && session.remote_ready
-                && !session.pairing
+                && session.pairing.is_none()
                 && session.info.capabilities.contains(&capability),
             "unauthorized clipboard message"
         );
