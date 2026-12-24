@@ -242,8 +242,13 @@ struct Link {
     cancelled: Mutex<Option<SyncClose>>,
     cancel: Notify,
     dropped: Notify,
+    /// When bytes last moved, on the stream or between a pipe and the application.
+    activity: Mutex<Instant>,
 }
 impl Link {
+    fn touch(&self) {
+        *self.activity.lock().unwrap() = Instant::now();
+    }
     /// Ends both directions at once; the first reason stays.
     fn cancel(&self, reason: SyncClose) {
         self.cancelled.lock().unwrap().get_or_insert(reason);
@@ -254,7 +259,8 @@ impl Link {
 }
 
 /// One end of a data sync channel. One thread may read while another writes. Dropping it
-/// delivers what was written, for up to 30 s, then ends the channel.
+/// delivers what was written, then ends the channel; it gives up once the peer takes nothing for 30 s, or after
+/// two and a half.
 ///
 /// Written does not mean received: the peer may still refuse the channel (`SyncClose::Busy`) or
 /// stop reading. And the end of the peer's bytes does not say that the peer was done: a peer that
@@ -275,11 +281,21 @@ impl SyncChannel {
     /// Reads what is there, waiting up to `timeout` for the first byte. `Ok(0)`: the peer finished
     /// its direction.
     pub fn read(&self, buf: &mut [u8], timeout: Duration) -> Result<usize, SyncError> {
-        self.link.incoming.read(buf, timeout)
+        self.moved(self.link.incoming.read(buf, timeout))
     }
     /// Queues some of `data`, waiting up to `timeout` for room; returns how much was taken.
     pub fn write(&self, data: &[u8], timeout: Duration) -> Result<usize, SyncError> {
-        self.link.outgoing.write(data, timeout)
+        self.moved(self.link.outgoing.write(data, timeout))
+    }
+    fn moved(&self, result: Result<usize, SyncError>) -> Result<usize, SyncError> {
+        if matches!(result, Ok(1..)) {
+            self.link.touch();
+        }
+        result
+    }
+    /// Bytes read from the channel moved on, to an application behind it.
+    pub(crate) fn delivering(&self) {
+        self.link.touch();
     }
     /// Ends this direction after the queued bytes; reading goes on.
     pub fn finish(&self) {
@@ -317,9 +333,12 @@ pub(crate) struct SyncTimeouts {
     pub open: Duration,
     /// How long the peer may take to read `SyncOpen`; see `SyncPump::run`.
     pub settle: Duration,
-    /// Delivering what was written after the application dropped the channel.
+    /// How long the peer may take nothing of what was written, once the application dropped the
+    /// channel.
     pub linger: Duration,
-    /// Nothing moving in either direction; only collects channels someone forgot to close.
+    /// How long that may go on in all, so that a slow peer does not keep the channel's place.
+    pub linger_total: Duration,
+    /// Nothing moving in either direction, here or on the stream; only collects channels someone forgot to close.
     pub idle: Duration,
 }
 impl Default for SyncTimeouts {
@@ -327,7 +346,10 @@ impl Default for SyncTimeouts {
         Self {
             open: Duration::from_secs(10),
             settle: Duration::from_secs(20),
+            // A peer's buffers free up in steps of 64 KiB: one that reads less than that in 30 s
+            // is given up too. Longer would keep the places of a peer whose application hangs.
             linger: Duration::from_secs(30),
+            linger_total: Duration::from_secs(150),
             idle: Duration::from_secs(300),
         }
     }
@@ -338,7 +360,6 @@ impl Default for SyncTimeouts {
 pub(crate) struct SyncPump {
     link: Arc<Link>,
     timeouts: SyncTimeouts,
-    activity: Mutex<Instant>,
     /// A byte of the peer has arrived.
     heard: AtomicBool,
 }
@@ -357,11 +378,11 @@ pub(crate) fn channel(id: String, device_id: String) -> (SyncChannel, SyncPump, 
         cancelled: Mutex::default(),
         cancel: Notify::new(),
         dropped: Notify::new(),
+        activity: Mutex::new(Instant::now()),
     });
     let pump = SyncPump {
         link: link.clone(),
         timeouts: SyncTimeouts::default(),
-        activity: Mutex::new(Instant::now()),
         heard: AtomicBool::new(false),
     };
     let control = SyncControl(link.clone());
@@ -382,6 +403,18 @@ impl SyncPump {
     }
     pub(crate) fn finish_arriving(&self) {
         self.link.incoming.end();
+    }
+    /// Takes what waits to be sent, as a stream with room does.
+    pub(crate) fn depart(&self) -> usize {
+        self.depart_some(usize::MAX)
+    }
+    pub(crate) fn depart_some(&self, limit: usize) -> usize {
+        let mut count = 0;
+        self.link.outgoing.update(|s| {
+            count = s.data.len().min(limit);
+            s.data.drain(..count);
+        });
+        count
     }
     pub(crate) fn closed(&self) -> Option<SyncClose> {
         self.link.outgoing.state.lock().unwrap().closed
@@ -434,7 +467,9 @@ impl SyncPump {
             _ = self.idle() => self.link.cancel(SyncClose::TimedOut),
             _ = async {
                 self.link.dropped.notified().await;
-                tokio::time::sleep(self.timeouts.linger).await;
+                self.touch();
+                let limit = self.timeouts.linger_total;
+                let _ = tokio::time::timeout(limit, self.still_for(self.timeouts.linger)).await;
             } => self.link.cancel(SyncClose::Aborted),
         }
         let cancelled = *self.link.cancelled.lock().unwrap();
@@ -453,11 +488,15 @@ impl SyncPump {
         }
     }
     fn touch(&self) {
-        *self.activity.lock().unwrap() = Instant::now();
+        self.link.touch();
     }
     async fn idle(&self) {
+        self.still_for(self.timeouts.idle).await;
+    }
+    /// Until nothing has moved for `limit`.
+    async fn still_for(&self, limit: Duration) {
         loop {
-            let deadline = *self.activity.lock().unwrap() + self.timeouts.idle;
+            let deadline = *self.link.activity.lock().unwrap() + limit;
             if deadline <= Instant::now() {
                 return;
             }
@@ -482,14 +521,21 @@ impl SyncPump {
             };
             match taken {
                 Taken::Data(data) => {
-                    if let Err(error) = send.write_all(&data).await {
-                        let reason = match error {
-                            quinn::WriteError::Stopped(code) => SyncClose::from_code(code),
-                            _ => SyncClose::Disconnected,
-                        };
-                        return pipe.close(reason, true);
+                    let mut rest = &data[..];
+                    while !rest.is_empty() {
+                        match send.write(rest).await {
+                            Ok(count) => rest = &rest[count..],
+                            Err(error) => {
+                                let reason = match error {
+                                    quinn::WriteError::Stopped(code) => SyncClose::from_code(code),
+                                    _ => SyncClose::Disconnected,
+                                };
+                                return pipe.close(reason, true);
+                            }
+                        }
+                        // Also a slow peer that takes only a part is still there.
+                        self.touch();
                     }
-                    self.touch();
                 }
                 Taken::Ended => {
                     let _ = send.finish();
@@ -685,6 +731,79 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn a_slow_peer_gets_everything_from_a_dropped_channel() {
+        let timeouts = SyncTimeouts {
+            linger: Duration::from_millis(1200),
+            ..Default::default()
+        };
+        over_quic(timeouts, |one, two| {
+            let chunk = vec![0u8; CHUNK_BYTES];
+            let mut sent = 0;
+            while let Ok(count) = one.write(&chunk, Duration::from_millis(300)) {
+                sent += count;
+            }
+            drop(one);
+            let start = Instant::now();
+            let mut buf = vec![0u8; CHUNK_BYTES / 2];
+            let mut got = 0;
+            loop {
+                match two.read(&mut buf, LONG) {
+                    Ok(0) => break,
+                    Ok(count) => got += count,
+                    Err(error) => panic!("{error} after {got} of {sent}"),
+                }
+                // Slow for longer than the limit; what the pipe held has left by then.
+                if start.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(300));
+                }
+            }
+            assert_eq!(got, sent);
+        });
+    }
+
+    #[test]
+    fn a_dropped_channel_does_not_wait_for_a_slow_peer_without_end() {
+        let timeouts = SyncTimeouts {
+            settle: Duration::ZERO,
+            linger_total: Duration::from_millis(500),
+            ..Default::default()
+        };
+        over_quic(timeouts, |one, two| {
+            let chunk = vec![0u8; CHUNK_BYTES];
+            while one.write(&chunk, Duration::from_millis(300)).is_ok() {}
+            drop(one);
+            thread::sleep(Duration::from_secs(1));
+            let mut buf = vec![0u8; CHUNK_BYTES];
+            let end = loop {
+                match two.read(&mut buf, LONG) {
+                    Ok(count) => assert_ne!(count, 0, "cut short, not finished"),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(end, SyncError::Closed(SyncClose::Aborted));
+        });
+    }
+
+    #[test]
+    fn a_slow_application_is_not_an_idle_channel() {
+        let (channel, mut pump, _) = channel("c".into(), "d".into());
+        pump.timeouts.idle = Duration::from_millis(400);
+        assert_eq!(pump.arrive(&[0; 20], SOON), 20);
+        let start = Instant::now();
+        let reader = thread::spawn(move || {
+            for _ in 0..20 {
+                assert_eq!(channel.read(&mut [0u8; 1], SOON), Ok(1));
+                thread::sleep(SOON);
+            }
+            channel
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async { pump.idle().await });
+        assert!(start.elapsed() >= Duration::from_millis(1200));
+        drop(reader.join().unwrap());
     }
 
     #[test]

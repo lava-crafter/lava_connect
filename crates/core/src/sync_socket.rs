@@ -8,7 +8,7 @@ use std::{
     net::Shutdown,
     os::{fd::AsRawFd, unix::net::UnixStream},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -24,12 +24,19 @@ const STACK_BYTES: usize = 256 * 1024;
 struct Limits {
     /// How long the application may leave its socket full before the channel is given up.
     stalled: Duration,
-    /// How long the peer may take nothing of what an application left behind when it closed.
+    /// How long the peer may take nothing of what an application left behind when it closed. After
+    /// the peer finished, the application may also only have finished writing: a hangup does not
+    /// tell. The peer's buffers free up in steps of 64 KiB, so less than that counts
+    /// as nothing.
     linger: Duration,
+    /// How long delivering that may take in all.
+    linger_total: Duration,
 }
 const LIMITS: Limits = Limits {
     stalled: Duration::from_secs(300),
     linger: Duration::from_secs(30),
+    // The channel adds as much for what it holds itself.
+    linger_total: Duration::from_secs(150),
 };
 
 struct Ended(Option<Box<dyn FnOnce() + Send + Sync>>);
@@ -49,6 +56,8 @@ struct Bridge {
     to_app_over: AtomicBool,
     /// The application closed its end.
     app_gone: AtomicBool,
+    /// When a hangup was first seen while bytes waited for the peer.
+    hung_up_at: Mutex<Option<Instant>>,
     limits: Limits,
     _ended: Ended,
 }
@@ -59,7 +68,8 @@ impl SyncChannel {
     ///
     /// Shutting that end down for writing finishes this direction, and the peer finishing shows as
     /// the end of the stream. Closing it ends the channel after what was written, or once the peer
-    /// has taken none of that for 30 s. When the channel ends any other way the socket closes, which
+    /// has taken none of that for 30 s; at the latest after 5 minutes. The
+    /// same goes for an application that only finished writing, once the peer has finished too. When the channel ends any other way the socket closes, which
     /// also reads as an end of the stream. An application that reads nothing for 5 minutes while
     /// bytes wait for it loses the channel.
     ///
@@ -84,6 +94,7 @@ impl SyncChannel {
             channel: self,
             to_app_over: AtomicBool::new(false),
             app_gone: AtomicBool::new(false),
+            hung_up_at: Mutex::default(),
             limits,
             _ended: ended,
         });
@@ -152,21 +163,33 @@ impl Bridge {
                     data = &data[count..];
                     left_behind = None;
                 }
-                Err(SyncError::Timeout) if self.hung_up(Duration::ZERO) => {
-                    let since = *left_behind.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= self.limits.linger {
-                        // Not `finish`: the peer must not take what it got for everything.
-                        self.channel.abort();
-                        return false;
-                    }
+                Err(SyncError::Timeout) => {
+                    left_behind.get_or_insert_with(Instant::now);
                 }
-                Err(SyncError::Timeout) => {}
                 Err(SyncError::Closed(_)) => return false,
+            }
+            if data.is_empty() {
+                break;
+            }
+            if !self.hung_up(Duration::ZERO) {
+                left_behind = None;
+                continue;
+            }
+            let first = *self
+                .hung_up_at
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Instant::now);
+            if first.elapsed() >= self.limits.linger_total
+                || left_behind.is_some_and(|since| since.elapsed() >= self.limits.linger)
+            {
+                // Not `finish`: the peer must not take what it got for everything.
+                self.channel.abort();
+                return false;
             }
         }
         true
     }
-
     fn to_app(&self) {
         let end = self.send_to_app();
         let _ = self.socket.shutdown(end);
@@ -215,6 +238,7 @@ impl Bridge {
             if let Ok(sent) = usize::try_from(sent) {
                 data = &data[sent..];
                 progress = Instant::now();
+                self.channel.delivering();
                 continue;
             }
             let error = io::Error::last_os_error();
@@ -258,6 +282,7 @@ mod tests {
     const SHORT: Limits = Limits {
         stalled: Duration::from_secs(2),
         linger: Duration::from_secs(1),
+        linger_total: Duration::from_secs(4),
     };
 
     /// A channel whose peer does only what the test does through the pump.
@@ -286,9 +311,14 @@ mod tests {
     }
     impl Fixture {
         /// Writes until nothing more fits anywhere on the way to the peer.
-        fn fill_to_peer(&mut self) {
+        /// Returns how much it wrote.
+        fn fill_to_peer(&mut self) -> usize {
             self.socket.set_write_timeout(Some(TICK)).unwrap();
-            while self.socket.write(&[7; CHUNK_BYTES]).is_ok() {}
+            let mut written = 0;
+            while let Ok(count) = self.socket.write(&[7; CHUNK_BYTES]) {
+                written += count;
+            }
+            written
         }
         /// Sends as the peer until the application's socket is full and more is waiting.
         /// Returns how much it sent.
@@ -334,6 +364,44 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(pump.closed(), Some(SyncClose::Aborted));
+    }
+
+    #[test]
+    fn an_application_that_finished_writing_keeps_a_slow_peer_after_that_finished_too() {
+        let mut f = fixture(SHORT);
+        let written = f.fill_to_peer();
+        f.socket.shutdown(Shutdown::Write).unwrap();
+        f.pump.finish_arriving();
+        assert_eq!(read_all(&f.socket), b"");
+        let start = Instant::now();
+        let mut taken = 0;
+        // Slow, for longer than the limit.
+        for _ in 0..5 {
+            thread::sleep(SHORT.linger / 2);
+            taken += f.pump.depart();
+        }
+        assert_eq!(f.pump.closed(), None);
+        while taken < written && start.elapsed() < Duration::from_secs(8) {
+            taken += f.pump.depart();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(taken, written);
+        assert_eq!(f.pump.closed(), None);
+    }
+
+    #[test]
+    fn a_closed_socket_frees_the_channel_although_the_peer_is_slow() {
+        let mut f = fixture(SHORT);
+        f.fill_to_peer();
+        drop(f.socket);
+        let start = Instant::now();
+        while f.pump.closed().is_none() {
+            assert!(start.elapsed() < SHORT.linger_total * 2);
+            // A little each time: a whole pipe at once would soon be all.
+            f.pump.depart_some(1000);
+            thread::sleep(SHORT.linger / 4);
+        }
+        assert_eq!(f.pump.closed(), Some(SyncClose::Aborted));
     }
 
     #[test]
