@@ -8,6 +8,7 @@ import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Base64
 import androidx.core.app.NotificationCompat
@@ -16,6 +17,8 @@ import com.lavacrafter.connect.display.ActiveDisplay
 import com.lavacrafter.connect.display.DisplaySessions
 import com.lavacrafter.connect.link.WifiDirectLink
 import com.lavacrafter.connect.nativecore.NativeCore
+import com.lavacrafter.connect.sync.LavaNoteReceiver
+import com.lavacrafter.connect.sync.SyncPeers
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -63,6 +66,11 @@ data class DeviceInfo(
     /** Last measured rates in kbit/s, 0 if not measured. */
     val lanKbps: Int = 0,
     val directKbps: Int = 0,
+    /** Both devices can sync data of apps (known while connected). */
+    val dataSyncSupported: Boolean = false,
+    val dataSyncEnabled: Boolean = false,
+    /** Both sides allow data sync and the peer is connected. */
+    val dataSyncReady: Boolean = false,
 )
 
 data class ClipboardGroup(
@@ -84,6 +92,8 @@ data class ConnectState(
     /** UDP port the core is bound to, and this device's `ip:port` addresses (IPv4 first). */
     val listenPort: Int = 0,
     val addresses: List<String> = emptyList(),
+    /** Lava Note can sync over this app, as of the last [ConnectService.checkLavaNote]. */
+    val lavaNoteAvailable: Boolean = false,
 )
 
 class ConnectService : Service() {
@@ -110,6 +120,7 @@ class ConnectService : Service() {
     private val clipboard by lazy { getSystemService(ClipboardManager::class.java) }
     private var logWatcher: Job? = null
     private var wifiDirect: WifiDirectLink? = null
+    private val lavaNote by lazy { LavaNoteReceiver(this, scope) }
 
     // Owned by the current watcher; a stopped watcher must never touch its successor's process.
     private var logProcess: AtomicReference<Process?>? = null
@@ -193,8 +204,7 @@ class ConnectService : Service() {
                             key,
                             port,
                             WifiDirectLink.support(this@ConnectService),
-                            // Not until the app can hand the channels to Lava Note.
-                            dataSync = false,
+                            dataSync = true,
                         )
                     val native =
                         try {
@@ -213,6 +223,7 @@ class ConnectService : Service() {
                         } else {
                             handle = native
                             DisplaySessions.commands = { command -> NativeCore.command(native, command.toString()) }
+                            SyncPeers.shared.coreStarted { deviceId -> syncChannel(NativeCore.syncOpen(native, deviceId)) }
                             wifiDirect =
                                 WifiDirectLink(this@ConnectService, scope) { command ->
                                     if (handle == native) NativeCore.command(native, command.toString())
@@ -282,6 +293,9 @@ class ConnectService : Service() {
                                     d.optString("link_reason"),
                                     d.optInt("lan_kbps"),
                                     d.optInt("direct_kbps"),
+                                    d.optBoolean("data_sync_supported"),
+                                    d.optBoolean("data_sync_enabled"),
+                                    d.optBoolean("data_sync_ready"),
                                 )
                             }
                         }
@@ -302,6 +316,7 @@ class ConnectService : Service() {
                             addresses = addresses,
                             error = newCoreError ?: _state.value.error,
                         )
+                    SyncPeers.shared.update(_state.value.localId, _state.value.running, devices)
                     processEvents(events)
                     delay(400)
                 }
@@ -366,6 +381,18 @@ class ConnectService : Service() {
 
                 "link_released" -> {
                     wifiDirect?.release(event.getString("link_id"))
+                }
+
+                "sync_incoming" -> {
+                    val native = requireHandle()
+                    val channelId = event.getString("channel_id")
+                    lavaNote.incoming(event.getString("device_id"), channelId) {
+                        syncChannel(NativeCore.syncTake(native, channelId))
+                    }
+                }
+
+                "sync_ended" -> {
+                    lavaNote.ended(event.getString("channel_id"))
                 }
 
                 "display_stopped" -> {
@@ -646,6 +673,7 @@ class ConnectService : Service() {
         if (destroyed) return
         scope.launch {
             coreJob?.cancelAndJoin()
+            stopSync()
             stopLogWatcher()
             wifiDirect?.close()
             wifiDirect = null
@@ -657,6 +685,20 @@ class ConnectService : Service() {
             _state.value = _state.value.copy(running = false)
             if (!destroyed) startCore()
         }
+    }
+
+    /** Owns the descriptor of a data sync channel; the core returns -1 when there is none. */
+    private fun syncChannel(descriptor: Int): ParcelFileDescriptor? = if (descriptor < 0) null else ParcelFileDescriptor.adoptFd(descriptor)
+
+    /** Before the core stops: it reports nothing afterwards. */
+    private fun stopSync() {
+        SyncPeers.shared.coreStopped()
+        lavaNote.stop()
+    }
+
+    /** Looks whether Lava Note can sync, which starts it for a moment; see [ConnectState.lavaNoteAvailable]. */
+    fun checkLavaNote() {
+        scope.launch { _state.value = _state.value.copy(lavaNoteAvailable = lavaNote.available()) }
     }
 
     private fun requireHandle(): Long = handle.also { check(it != 0L) { "Connection service is not running" } }
@@ -693,6 +735,7 @@ class ConnectService : Service() {
         wifiDirect?.close()
         wifiDirect = null
         DisplaySessions.commands = null
+        stopSync()
         if (handle != 0L) {
             runCatching { NativeCore.stop(handle) }
             handle = 0L

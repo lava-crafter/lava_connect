@@ -34,6 +34,7 @@
 | AndroidX lifecycle（所有直接引用模块） | 2.11.0 |
 | Compose BOM | 2026.09.00 |
 | JUnit 4 | 4.13.2（该坐标已是最新版） |
+| Robolectric | 4.15.1（和 Lava Note 相同） |
 | `com.lavacrafter.plugins:sync`（`lava_plugin_api`） | 1.0.0-alpha.1（composite build，CI 固定 `618150f`） |
 | Shizuku API / provider | 13.1.5（2026-10-29 核对 Maven Central 最新稳定版） |
 | NDK / SDK build-tools / cargo-ndk | 30.0.16248370 / 37.0.0 / 4.1.2 |
