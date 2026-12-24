@@ -7,5 +7,5 @@ if [[ -d /tmp/opencode && -w /tmp/opencode ]]; then base="${TMPDIR:-/tmp/opencod
 temporary="$(mktemp -d "$base/lava-jni.XXXXXX")"
 trap 'rm -rf "$temporary"' EXIT
 javac -d "$temporary/classes" bindings/android-jni/tests/java/NativeCore.java
-java -cp "$temporary/classes" com.lavacrafter.connect.nativecore.NativeCore \
+java --add-opens java.base/java.io=ALL-UNNAMED -cp "$temporary/classes" com.lavacrafter.connect.nativecore.NativeCore \
     "$(pwd)/target/debug/liblava_connect.so" "$temporary/identity"
