@@ -139,7 +139,7 @@ impl Actor {
     fn sync_granted(&self, id: &str, session: &Session) -> bool {
         self.config.data_sync
             && self.trust.devices.get(id).is_some_and(|t| t.data_sync)
-            && !session.pairing
+            && session.pairing.is_none()
             && session.info.capabilities.contains(&DATA_SYNC)
     }
     /// Opens a channel for the application, unless the permission went away since it asked.

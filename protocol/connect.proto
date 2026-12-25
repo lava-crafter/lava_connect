@@ -43,8 +43,18 @@ message DeviceInfo {
   // default gateway's MAC and the subnet, empty if unknown.
   bool wired = 9;
   bytes place = 10;
+  // This device derives the pairing code from committed nonces (docs/protocol.md). Pairing with
+  // a device that does not say so is refused; devices that are already paired still connect.
+  bool pairing_nonces = 11;
 }
-message PairRequest {}
+message PairRequest {
+  // From the device with the lower ID: SHA-256 commitment to its nonce. Empty from the other.
+  bytes commitment = 1;
+}
+// First from the device with the higher ID, in answer to the commitment; then the committed one.
+message PairNonce {
+  bytes nonce = 1;
+}
 message PairConfirm {}
 message PairCancel {}
 message Ping {}
@@ -129,6 +139,7 @@ message Envelope {
     LinkHostReady link_host_ready = 13;
     LinkClose link_close = 14;
     PathSelect path_select = 15;
+    PairNonce pair_nonce = 16;
   }
 }
 
