@@ -23,6 +23,7 @@ import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -265,19 +266,37 @@ class LavaNoteReceiverTest {
         val found = scope.async { receiver.available() }
         assertTrue(note.bound)
         note.connect()
-        assertTrue(found.getCompleted())
+        assertEquals(true, found.getCompleted())
         assertFalse(note.bound)
         note.offers = false
         val nothing = scope.async { receiver.available() }
         note.connect()
-        assertFalse(nothing.getCompleted())
+        assertEquals(false, nothing.getCompleted())
         // Not while a channel needs it.
         note.offers = true
         incoming("1")
         note.connect()
         val again = scope.async { receiver.available() }
         idle()
-        assertTrue(again.getCompleted() && note.bound)
+        assertEquals(true, again.getCompleted())
+        assertTrue(note.bound)
+    }
+
+    @Test fun noAnswerIsNotTakenForALavaNoteWithoutSync() {
+        val slow = scope.async { receiver.available() }
+        shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.SECONDS)
+        assertNull(slow.getCompleted())
+        val dying = scope.async { receiver.available() }
+        note.connect(DeadBinder())
+        assertNull(dying.getCompleted())
+        val stopped = scope.async { receiver.available() }
+        receiver.stop()
+        idle()
+        assertNull(stopped.getCompleted())
+        assertFalse(note.bound)
+        // Not installed, or stopped by the user, is an answer.
+        note.found = false
+        assertEquals(false, scope.async { receiver.available() }.getCompleted())
     }
 
     private class DeadBinder : Binder() {

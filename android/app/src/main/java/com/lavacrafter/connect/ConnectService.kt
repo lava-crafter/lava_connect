@@ -698,7 +698,11 @@ class ConnectService : Service() {
 
     /** Looks whether Lava Note can sync, which starts it for a moment; see [ConnectState.lavaNoteAvailable]. */
     fun checkLavaNote() {
-        scope.launch { _state.value = _state.value.copy(lavaNoteAvailable = lavaNote.available()) }
+        scope.launch {
+            // Before reading the state, which changes while this waits.
+            val available = lavaNote.available() ?: return@launch
+            _state.value = _state.value.copy(lavaNoteAvailable = available)
+        }
     }
 
     private fun requireHandle(): Long = handle.also { check(it != 0L) { "Connection service is not running" } }

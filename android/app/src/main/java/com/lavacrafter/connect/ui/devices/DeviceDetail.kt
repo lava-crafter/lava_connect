@@ -29,7 +29,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -39,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.lavacrafter.connect.DeviceInfo
 import com.lavacrafter.connect.R
 import com.lavacrafter.connect.ui.common.CopyableId
@@ -77,7 +77,11 @@ internal fun DeviceDetail(
     /** Look whether Lava Note can sync; the answer arrives as [lavaNoteAvailable]. */
     onCheckLavaNote: () -> Unit = {},
 ) {
-    LaunchedEffect(device.id, device.trusted) { if (device.trusted) onCheckLavaNote() }
+    // Again on return to the app: the user may have installed or first opened Lava Note meanwhile.
+    LifecycleResumeEffect(device.id, device.trusted, device.dataSyncSupported) {
+        if (device.trusted) onCheckLavaNote()
+        onPauseOrDispose {}
+    }
     var confirmUnpair by rememberSaveable(device.id) { mutableStateOf(false) }
     Column(
         Modifier

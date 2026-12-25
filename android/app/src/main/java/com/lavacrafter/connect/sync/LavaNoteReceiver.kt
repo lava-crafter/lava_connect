@@ -29,6 +29,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 private const val TAG = "LavaNoteReceiver"
 private const val BIND_TIMEOUT_MILLIS = 10_000L
 
+/** Lava Note may be usable, but did not answer this time: it took too long, died or was updated. */
+private class NoAnswerException(
+    message: String,
+) : Exception(message)
+
 /**
  * Hands the channels other devices open to Lava Note. Binds its receiver, waking the app if needed,
  * and keeps it bound until the core has closed its end of every channel handed over, so that Android
@@ -96,25 +101,39 @@ internal class LavaNoteReceiver(
         deviceId: String,
         channel: ParcelFileDescriptor,
     ): Boolean =
-        whileBound { receiver ->
-            withContext(io) {
-                try {
-                    receiver.onIncomingChannel(deviceId, channel)
-                } catch (e: Exception) {
-                    // It died, or threw.
-                    Log.w(TAG, "Lava Note did not take a channel: $e")
-                    false
+        try {
+            whileBound { receiver ->
+                withContext(io) {
+                    try {
+                        receiver.onIncomingChannel(deviceId, channel)
+                    } catch (e: Exception) {
+                        // It died, or threw.
+                        Log.w(TAG, "Lava Note did not take a channel: $e")
+                        false
+                    }
                 }
-            }
-        } ?: false
+            } ?: false
+        } catch (e: NoAnswerException) {
+            Log.w(TAG, "a channel is refused: ${e.message}")
+            false
+        }
 
     /** The core closed its end of a channel; also called for channels that never got here. */
     fun ended(channelId: String) {
         if (channels.remove(channelId)) unbindIfIdle()
     }
 
-    /** Whether Lava Note is installed, trusted, and has something to sync. Starts it for a moment. */
-    suspend fun available(): Boolean = whileBound { true } ?: false
+    /**
+     * Whether Lava Note is installed, trusted, and has something to sync; null if it did not answer
+     * this time. Starts it for a moment.
+     */
+    suspend fun available(): Boolean? =
+        try {
+            whileBound { true } ?: false
+        } catch (e: NoAnswerException) {
+            Log.w(TAG, "cannot tell whether Lava Note can sync: ${e.message}")
+            null
+        }
 
     /** The core stopped: its channels are closed and it will not report their end any more. */
     fun stop() {
@@ -123,7 +142,10 @@ internal class LavaNoteReceiver(
         binding?.let(::drop)
     }
 
-    /** Null without calling [block] when Lava Note offers no receiver this app can use. */
+    /**
+     * Null without calling [block] when Lava Note offers no receiver this app can use; throws
+     * [NoAnswerException] when that could not be found out.
+     */
     private suspend fun <T> whileBound(block: suspend (ISyncReceiver) -> T): T? {
         busy++
         try {
@@ -131,7 +153,7 @@ internal class LavaNoteReceiver(
             val binder = withTimeoutOrNull(BIND_TIMEOUT_MILLIS) { current.binder.await() }
             if (binder == null) {
                 drop(current)
-                return null
+                throw NoAnswerException("Lava Note did not connect")
             }
             return withContext(io) { ask(binder) }?.let { block(it) }
         } finally {
@@ -175,8 +197,7 @@ internal class LavaNoteReceiver(
                     ?.let(ISyncReceiver.Stub::asInterface)
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Lava Note did not answer: $e")
-            null
+            throw NoAnswerException("Lava Note did not answer: $e")
         }
 
     private fun unbindIfIdle() {
