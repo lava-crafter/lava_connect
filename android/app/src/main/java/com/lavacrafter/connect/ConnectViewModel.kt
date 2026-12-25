@@ -134,6 +134,8 @@ class ConnectViewModel(
 
     fun updateBackgroundRead() = repository.updateBackgroundRead()
 
+    fun checkLavaNote() = repository.checkLavaNote()
+
     fun confirmPair(
         id: String,
         code: String,

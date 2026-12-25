@@ -168,6 +168,9 @@
     <string name="device_direct_standby">直连已就绪，目前使用局域网</string>
     <string name="device_direct_prefer">总是使用直连</string>
     <string name="device_direct_prefer_description">扩展屏不先测量局域网，直接使用直连</string>
+    <string name="device_lava_note">允许 Lava Note 同步</string>
+    <string name="device_lava_note_description">两台设备上的 Lava Note 通过这个连接同步笔记</string>
+    <string name="device_lava_note_not_ready">需要在两台设备上都打开「允许 Lava Note 同步」</string>
     <string name="link_reason_lan_sufficient">使用局域网：速度足够（%1$s）</string>
     <string name="link_reason_lan_slow">使用直连：局域网太慢（%1$s，直连 %2$s）</string>
     <string name="link_reason_direct_not_faster">使用局域网：直连并不更快</string>

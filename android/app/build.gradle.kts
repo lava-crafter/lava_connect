@@ -31,6 +31,12 @@ val releaseSigning =
 fun signingProperty(vararg names: String): String? =
     names.firstNotNullOfOrNull { name -> releaseSigning.getProperty(name)?.takeIf(String::isNotBlank) }
 
+/** The Lava Note this build type syncs for: the one with the same signing key. */
+fun com.android.build.api.dsl.VariantDimension.lavaNote(applicationId: String) {
+    manifestPlaceholders["lavaNotePackage"] = applicationId
+    buildConfigField("String", "LAVA_NOTE_PACKAGE", "\"$applicationId\"")
+}
+
 android {
     namespace = "com.lavacrafter.connect"
     compileSdk = 37
@@ -43,10 +49,12 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         ndk { abiFilters += "arm64-v8a" }
+        lavaNote("com.lavacrafter.notes")
     }
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            lavaNote("com.lavacrafter.notes.debug")
         }
         release {
             if (releaseSigningFile.isFile) {
@@ -68,6 +76,9 @@ android {
         aidl = true
         buildConfig = true
     }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -75,6 +86,7 @@ android {
 }
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.15.1")
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
@@ -91,6 +103,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    implementation("com.lavacrafter.plugins:sync:1.0.0-alpha.1")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
 }

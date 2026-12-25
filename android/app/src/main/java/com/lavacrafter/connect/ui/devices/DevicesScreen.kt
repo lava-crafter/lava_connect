@@ -80,6 +80,7 @@ internal fun DevicesScreen(
     onDirect: (DeviceInfo, Boolean) -> Unit = { _, _ -> },
     onLink: (DeviceInfo, Boolean) -> Unit = { _, _ -> },
     onPreferDirect: (DeviceInfo, Boolean) -> Unit = { _, _ -> },
+    onCheckLavaNote: () -> Unit = {},
 ) {
     var pairingId by rememberSaveable { mutableStateOf<String?>(null) }
     var addOpen by rememberSaveable { mutableStateOf(false) }
@@ -103,6 +104,8 @@ internal fun DevicesScreen(
             onDirect = { onDirect(device, it) },
             onLink = { onLink(device, it) },
             onPreferDirect = { onPreferDirect(device, it) },
+            lavaNoteAvailable = state.lavaNoteAvailable,
+            onCheckLavaNote = onCheckLavaNote,
         )
     }
     val list: @Composable (Modifier) -> Unit = { modifier ->

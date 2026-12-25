@@ -36,6 +36,7 @@ cargo run --locked -p lava-connect -- --name "Lava Desktop"
 ## Android
 
 Release 包名 `com.lavacrafter.connect`，debug 包名 `com.lavacrafter.connect.debug`，可共存安装且应用数据相互独立；Android 8.0+（minSdk 26，compileSdk / targetSdk 37），首要 ABI `arm64-v8a`。原先无后缀的 debug 安装不会自动迁移到新包名，新 debug 需要重新配对。
+构建需要和本仓库放在同一目录下的 [`lava_plugin_api`](https://github.com/Eric-1029/lava_plugin_api)（和 Lava Note 之间的同步契约，从源码引入）：`git clone https://github.com/Eric-1029/lava_plugin_api ../lava_plugin_api`。
 安装 JDK 17、Android SDK 37 / NDK、Rust Android target、`cargo-ndk`，然后：
 
 ```sh

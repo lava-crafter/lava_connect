@@ -6,11 +6,17 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/><uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <!-- Granted via Shizuku or adb for KDE Connect-style background clipboard reading. -->
     <uses-permission android:name="android.permission.READ_LOGS" tools:ignore="ProtectedPermissions"/><uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <queries><package android:name="${lavaNotePackage}"/></queries>
+    <!-- Guards the sync services of this app and of Lava Note, which declares it too: whichever is installed first defines it. -->
+    <permission android:name="${lavaNotePackage}.permission.SYNC" android:protectionLevel="signature" tools:ignore="SystemPermissionTypo"/>
+    <uses-permission android:name="${lavaNotePackage}.permission.SYNC" tools:ignore="SystemPermissionTypo"/>
     <application android:theme="@style/Theme.LavaConnect" android:label="Lava Connect" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:allowBackup="false" android:usesCleartextTraffic="false">
         <activity android:name=".MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
         <activity android:name=".ClipboardReadActivity" android:exported="false" android:theme="@style/Theme.LavaConnect.ClipboardReader" android:excludeFromRecents="true" android:noHistory="true" android:taskAffinity=""/>
         <activity android:name=".display.DisplayActivity" android:exported="false" android:theme="@style/Theme.LavaConnect.Display" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density" android:excludeFromRecents="true" android:launchMode="singleTask"/>
         <service android:name=".ConnectService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
+        <!-- Lava Note binds this. In the main process, which owns the core. -->
+        <service android:name=".sync.SyncTransportService" android:exported="true" android:permission="${lavaNotePackage}.permission.SYNC" tools:ignore="SystemPermissionTypo"><intent-filter><action android:name="com.lavacrafter.sync.TRANSPORT"/></intent-filter></service>
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.files" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths"/></provider>
         <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="${applicationId}.shizuku" android:multiprocess="false" android:enabled="true" android:exported="true" android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
     </application>
