@@ -407,6 +407,15 @@ enum NetworkEvent {
         sample: select::Sample,
     },
 }
+impl NetworkEvent {
+    /// The peer whose message this is.
+    fn sender(&self) -> Option<&str> {
+        match self {
+            Self::Wire { id, .. } | Self::Stream { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+}
 
 struct Actor {
     config: CoreConfig,
@@ -420,7 +429,7 @@ struct Actor {
     manual_dialing: HashSet<SocketAddr>,
     retry_after: HashMap<String, Instant>,
     pending_pair: HashSet<String>,
-    pair_requests: pairing::RequestLimit,
+    pair_requests: pairing::Requests,
     // Bounded history covers both received clipboard IDs and local watcher echoes.
     hashes: VecDeque<(Vec<u8>, Instant)>,
     ids: VecDeque<String>,
@@ -610,7 +619,19 @@ impl Actor {
                         });
                     } else { incoming.refuse(); }
                 },
-                Some(event) = self.network_rx.recv() => { if let Err(error) = self.network_event(event) { let fatal = error.is::<PersistenceFailure>(); self.error(error.to_string()); if fatal { break; } } },
+                Some(event) = self.network_rx.recv() => {
+                    let stranger = event.sender().is_some_and(|id| self.is_stranger(id));
+                    if let Err(error) = self.network_event(event) {
+                        let fatal = error.is::<PersistenceFailure>();
+                        if stranger && !fatal {
+                            // Anyone can cause these again and again.
+                            tracing::debug!(%error, "rejected an unknown device");
+                        } else {
+                            self.error(error.to_string());
+                        }
+                        if fatal { break; }
+                    }
+                },
                 _ = tick.tick() => self.tick(),
                 _ = retry_events.tick(), if !self.pending_events.is_empty() => self.flush_events(),
             }
@@ -629,6 +650,15 @@ impl Actor {
         self.snapshot.lock().unwrap().running = false;
         self.refresh();
         Ok(())
+    }
+    /// Neither trusted nor in a pairing the user started here.
+    fn is_stranger(&self, id: &str) -> bool {
+        !self.trust.devices.contains_key(id)
+            && self
+                .sessions
+                .get(id)
+                .and_then(|s| s.pairing.as_ref())
+                .is_none_or(|p| p.unknown)
     }
     fn error(&self, message: String) {
         tracing::warn!(%message, "core error");
@@ -915,8 +945,13 @@ impl Actor {
         let session = self.sessions.get_mut(id).context("not connected")?;
         if session.pairing.is_none() {
             if !session.info.pairing_nonces {
-                return self.refuse_old_pairing(id);
+                let _ = session.send(Body::PairCancel(proto::PairCancel {}));
+                bail!(
+                    "{} runs an older Lava Connect that cannot pair securely; update it and pair again",
+                    session.info.name
+                );
             }
+            self.pair_requests.expect(id, Instant::now());
             let pairing = Pairing::new(session.binding, &self.id, id);
             session.send(Body::PairRequest(pairing.request()))?;
             session.pairing = Some(pairing);
@@ -924,15 +959,39 @@ impl Actor {
         self.refresh();
         Ok(())
     }
-    /// The peer only knows the old code, which someone in the middle could make match. Falling
-    /// back to it would let them ask for it.
-    fn refuse_old_pairing(&mut self, id: &str) -> Result<()> {
-        let session = self.sessions.get(id).context("not connected")?;
+    /// The peer asked to pair and no pairing is open: opens one, or refuses and closes the
+    /// session. A peer that only knows the old code is refused too, since someone in the middle
+    /// could make that one match and would ask for it.
+    fn accept_pairing(&mut self, id: &str) -> Result<bool> {
+        let now = Instant::now();
+        let busy = self
+            .sessions
+            .values()
+            .any(|s| s.pairing.as_ref().is_some_and(|p| p.unknown));
+        let session = self.sessions.get_mut(id).context("not connected")?;
+        let unknown =
+            !self.trust.devices.contains_key(id) && !self.pair_requests.take_expected(id, now);
+        // Without the peer's name: anyone can cause these.
+        let refusal = if !session.info.pairing_nonces {
+            "A device with an older Lava Connect asked to pair; update it and pair again"
+        } else if unknown && (busy || !self.pair_requests.admit(now)) {
+            "Refused a pairing request, because other devices are asking too; to pair, press Pair \
+             on both devices"
+        } else {
+            let mut pairing = Pairing::new(session.binding, &self.id, id);
+            pairing.unknown = unknown;
+            if pairing.commits() {
+                session.send(Body::PairRequest(pairing.request()))?;
+            }
+            session.pairing = Some(pairing);
+            return Ok(true);
+        };
         let _ = session.send(Body::PairCancel(proto::PairCancel {}));
-        bail!(
-            "{} runs an older Lava Connect that cannot pair securely; update it and pair again",
-            session.info.name
-        );
+        session.close();
+        if self.pair_requests.report(refusal, now) {
+            self.error(refusal.into());
+        }
+        Ok(false)
     }
     fn finish_pair(&mut self, id: &str) -> Result<()> {
         let session = self.sessions.get(id).context("not connected")?;
@@ -995,6 +1054,7 @@ impl Actor {
             )))?;
             let session = self.sessions.get_mut(id).unwrap();
             session.pairing = None;
+            self.pair_requests.forget(id);
             // The peer's Ready may take as long as on a new session.
             session.started = Instant::now();
         }
@@ -1006,22 +1066,10 @@ impl Actor {
         let session = self.sessions.get_mut(id).unwrap();
         match body.context("empty protocol message")? {
             Body::PairRequest(request) => {
-                if session.pairing.is_none() {
-                    if !session.info.pairing_nonces {
-                        return self.refuse_old_pairing(id);
-                    }
-                    ensure!(
-                        self.trust.devices.contains_key(id)
-                            || self.pair_requests.admit(Instant::now()),
-                        "too many pairing requests from unknown devices; wait two minutes, or \
-                         start pairing on this device"
-                    );
-                    let pairing = Pairing::new(session.binding, &self.id, id);
-                    if pairing.commits() {
-                        session.send(Body::PairRequest(pairing.request()))?;
-                    }
-                    session.pairing = Some(pairing);
+                if session.pairing.is_none() && !self.accept_pairing(id)? {
+                    return Ok(());
                 }
+                let session = self.sessions.get_mut(id).unwrap();
                 // A peer cannot reset confirmations or the code by requesting again.
                 let pairing = session.pairing.as_mut().unwrap();
                 if let Some(nonce) = pairing.peer_request(request)? {
@@ -1137,6 +1185,7 @@ impl Actor {
                 if self.sessions.contains_key(&device_id) {
                     self.begin_pair(&device_id)?;
                 } else {
+                    self.pair_requests.expect(&device_id, Instant::now());
                     self.dial(&device_id)?;
                     self.pending_pair.insert(device_id);
                 }
@@ -1162,6 +1211,7 @@ impl Actor {
                 self.finish_pair(&device_id)?;
             }
             Command::CancelPair { device_id } => {
+                self.pair_requests.forget(&device_id);
                 self.pending_pair.remove(&device_id);
                 if let Some(session) = self.sessions.remove(&device_id) {
                     let _ = session.send(Body::PairCancel(proto::PairCancel {}));
@@ -1179,6 +1229,7 @@ impl Actor {
                     return Err(error);
                 }
                 self.pending_pair.remove(&device_id);
+                self.pair_requests.forget(&device_id);
                 self.retry_after.remove(&device_id);
                 if let Some(session) = self.sessions.remove(&device_id) {
                     session.close();
@@ -1652,14 +1703,14 @@ impl Actor {
             }
         }
         self.sessions.retain(|id, s| {
-            // A pairing gets its own time, however long the session has been up.
-            let since = match &s.pairing {
-                Some(pairing) => pairing.started,
-                None => s.started,
+            let expired = match &s.pairing {
+                Some(pairing) => pairing.expired(),
+                None => {
+                    (!self.trust.devices.contains_key(id) || !s.remote_ready)
+                        && s.started.elapsed() > pairing::TIMEOUT
+                }
             };
-            if (!self.trust.devices.contains_key(id) || !s.remote_ready || s.pairing.is_some())
-                && since.elapsed() > pairing::TIMEOUT
-            {
+            if expired {
                 s.close();
                 false
             } else {
@@ -2173,108 +2224,190 @@ mod tests {
         })
         .unwrap()
     }
-    /// Connects as a new device, says Hello and asks to pair; returns what `answer` finds.
-    async fn ask_to_pair<T>(
-        victim: &CoreHandle,
-        dir: &std::path::Path,
-        pairing_nonces: bool,
-        mut answer: impl FnMut(Option<Body>) -> Option<T>,
-    ) -> T {
-        let identity = Identity::load(dir, None).unwrap();
-        let endpoint = security::endpoint(&identity, 0).unwrap();
-        let connection = endpoint
-            .connect(
-                ([127, 0, 0, 1], victim.listen_port()).into(),
-                "lava-connect.local",
-            )
-            .unwrap()
-            .await
-            .unwrap();
-        let (mut send, mut recv) = connection.open_bi().await.unwrap();
-        let hello = proto::DeviceInfo {
-            id: identity.id(),
-            name: "Peer".into(),
-            platform: 1,
-            version: "0.1.0".into(),
-            capabilities: vec![1, 2],
-            protocol_version: proto::PROTOCOL_VERSION,
-            pairing_nonces,
-            ..Default::default()
-        };
-        let commitment = if identity.id() < victim.snapshot().device_id {
-            vec![1; 32]
-        } else {
-            Vec::new()
-        };
-        for body in [
-            Body::Hello(hello),
-            Body::PairRequest(proto::PairRequest { commitment }),
-        ] {
-            write_frame(&mut send, &proto::Envelope { body: Some(body) })
+    /// Another device, played by the test. Dropping it ends its connection.
+    struct Raw {
+        endpoint: quinn::Endpoint,
+        identity: Identity,
+    }
+    impl Raw {
+        fn new(dir: &std::path::Path) -> Self {
+            let identity = Identity::load(dir, None).unwrap();
+            let endpoint = security::endpoint(&identity, 0).unwrap();
+            Self { endpoint, identity }
+        }
+        /// Says Hello and asks to pair; whether the victim goes along.
+        async fn ask(&self, victim: &CoreHandle, pairing_nonces: bool) -> bool {
+            let commitment = if self.identity.id() < victim.snapshot().device_id {
+                vec![1; 32]
+            } else {
+                Vec::new()
+            };
+            let request = Body::PairRequest(proto::PairRequest { commitment });
+            self.say(victim, pairing_nonces, request).await
+        }
+        async fn say(&self, victim: &CoreHandle, pairing_nonces: bool, body: Body) -> bool {
+            let connection = self
+                .endpoint
+                .connect(
+                    ([127, 0, 0, 1], victim.listen_port()).into(),
+                    "lava-connect.local",
+                )
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            let hello = proto::DeviceInfo {
+                id: self.identity.id(),
+                name: "Peer".into(),
+                platform: 1,
+                version: "0.1.0".into(),
+                capabilities: vec![1, 2],
+                protocol_version: proto::PROTOCOL_VERSION,
+                pairing_nonces,
+                ..Default::default()
+            };
+            for body in [Body::Hello(hello), body] {
+                write_frame(&mut send, &proto::Envelope { body: Some(body) })
+                    .await
+                    .unwrap();
+            }
+            let accepted = async {
+                loop {
+                    match read_frame(&mut recv).await.map(|m| m.body) {
+                        Ok(Some(Body::PairRequest(_) | Body::PairNonce(_))) => return true,
+                        Ok(Some(Body::PairCancel(_))) | Err(_) => return false,
+                        Ok(_) => {}
+                    }
+                }
+            };
+            let accepted = tokio::time::timeout(Duration::from_secs(5), accepted)
+                .await
+                .unwrap();
+            // Keeps the pairing open until `leave`.
+            std::mem::forget((send, recv));
+            accepted
+        }
+        async fn leave(&self, victim: &CoreHandle) {
+            self.endpoint.close(0u8.into(), b"done");
+            let id = self.identity.id();
+            let gone = async {
+                while victim.snapshot().devices.iter().any(|d| d.id == id) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), gone)
                 .await
                 .unwrap();
         }
-        let found = async {
-            loop {
-                // An error is the victim closing the connection: `None`.
-                let message = read_frame(&mut recv).await.ok();
-                let ended = message.is_none();
-                if let Some(found) = answer(message.and_then(|m| m.body)) {
-                    return found;
-                }
-                assert!(!ended, "connection closed without the expected answer");
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(5), found)
-            .await
-            .unwrap()
+    }
+    fn errors(victim: &CoreHandle) -> Vec<String> {
+        victim
+            .drain_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                CoreEvent::Error { message } => Some(message),
+                _ => None,
+            })
+            .collect()
     }
     #[test]
     fn a_peer_without_nonces_cannot_pair() {
         let dir = crate::test_directory();
         let victim = victim(dir.path());
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            ask_to_pair(&victim, &dir.path().join("old"), false, |body| match body {
-                Some(Body::PairRequest(_) | Body::PairNonce(_)) => panic!("pairing went on"),
-                Some(Body::PairCancel(_)) | None => Some(()),
-                _ => None,
-            })
-            .await;
+            for i in 0..3 {
+                let old = Raw::new(&dir.path().join(format!("{i}")));
+                assert!(!old.ask(&victim, false).await);
+                old.leave(&victim).await;
+            }
         });
-        let snapshot = victim.snapshot();
-        assert!(snapshot.devices.iter().all(|d| d.pairing_code.is_none()));
-        assert!(snapshot.error.unwrap().contains("older Lava Connect"));
+        let errors = errors(&victim);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("older Lava Connect"));
     }
     #[test]
-    fn unknown_devices_cannot_keep_asking_to_pair() {
+    fn unknown_devices_pair_one_at_a_time() {
         let dir = crate::test_directory();
         let victim = victim(dir.path());
-        let answered =
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let mut answered = 0;
-                // Each one is a new identity on a new connection, like someone trying codes.
-                for i in 0..12 {
-                    let accepted =
-                        ask_to_pair(&victim, &dir.path().join(format!("{i}")), true, |body| {
-                            match body {
-                                Some(Body::PairRequest(_) | Body::PairNonce(_)) => Some(true),
-                                None => Some(false),
-                                _ => None,
-                            }
-                        })
-                        .await;
-                    answered += usize::from(accepted);
-                }
-                answered
-            });
-        assert_eq!(answered, 8);
-        assert!(
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let first = Raw::new(&dir.path().join("first"));
+            let second = Raw::new(&dir.path().join("second"));
+            assert!(first.ask(&victim, true).await);
+            assert!(!second.ask(&victim, true).await);
+            first.leave(&victim).await;
+            assert!(second.ask(&victim, true).await);
+            // This one never answers with its nonce, and loses its place soon.
+            let id = second.identity.id();
+            let started = Instant::now();
+            while victim.snapshot().devices.iter().any(|d| d.id == id) {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(started.elapsed() > Duration::from_secs(5));
+            let third = Raw::new(&dir.path().join("third"));
+            assert!(third.ask(&victim, true).await);
+        });
+    }
+    #[test]
+    fn nonsense_from_unknown_devices_is_not_shown_to_the_user() {
+        let dir = crate::test_directory();
+        let victim = victim(dir.path());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let peer = Raw::new(&dir.path().join("peer"));
+            let nonce = Body::PairNonce(proto::PairNonce { nonce: vec![1; 32] });
+            assert!(!peer.say(&victim, true, nonce).await);
+            peer.leave(&victim).await;
+        });
+        assert!(errors(&victim).is_empty());
+        assert!(victim.snapshot().error.is_none());
+    }
+    #[test]
+    fn a_cancelled_pairing_is_not_expected_any_more() {
+        let dir = crate::test_directory();
+        let victim = victim(dir.path());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let holder = Raw::new(&dir.path().join("holder"));
+            assert!(holder.ask(&victim, true).await);
+            let peer = Raw::new(&dir.path().join("peer"));
+            let device_id = peer.identity.id();
+            for command in [
+                Command::Pair {
+                    device_id: device_id.clone(),
+                },
+                Command::CancelPair { device_id },
+            ] {
+                victim.command(command).unwrap();
+            }
+            assert!(!peer.ask(&victim, true).await);
+        });
+    }
+    #[test]
+    fn a_device_the_user_picked_gets_past_unknown_ones_once() {
+        let dir = crate::test_directory();
+        let victim = victim(dir.path());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            // Each one is a new identity on a new connection, like someone trying codes.
+            for i in 0..12 {
+                let peer = Raw::new(&dir.path().join(format!("{i}")));
+                assert_eq!(peer.ask(&victim, true).await, i < 8, "request {i}");
+                peer.leave(&victim).await;
+            }
+            assert_eq!(errors(&victim).len(), 1);
+            let wanted = Raw::new(&dir.path().join("wanted"));
+            assert!(!wanted.ask(&victim, true).await);
+            wanted.leave(&victim).await;
+            // The device is not reachable from here, but the user has asked for it.
             victim
-                .snapshot()
-                .error
-                .unwrap()
-                .contains("too many pairing requests")
-        );
+                .command(Command::Pair {
+                    device_id: wanted.identity.id(),
+                })
+                .unwrap();
+            let wanted = Raw::new(&dir.path().join("wanted"));
+            assert!(wanted.ask(&victim, true).await);
+            wanted.leave(&victim).await;
+            let wanted = Raw::new(&dir.path().join("wanted"));
+            assert!(!wanted.ask(&victim, true).await);
+        });
     }
     #[test]
     fn manual_addresses_default_the_port_and_reject_non_unicast() {

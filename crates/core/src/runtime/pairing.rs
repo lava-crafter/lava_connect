@@ -7,16 +7,21 @@ use anyhow::{Result, ensure};
 use lava_protocol as proto;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
 const SIZE: usize = 32;
-/// Every exchange is one chance in a million for someone in the middle. Without a limit, a
-/// device that connects again and again could try until two codes match by luck.
+/// Someone in the middle has one chance in a million for each pair of codes, one from either
+/// device, that it can compare. Without a limit it could connect again and again until two match
+/// by luck. Only one pairing of an unknown device is open at a time (`Actor::accept_pairing`), so
+/// the pairs grow with the number of requests and not with its square.
 const MAX_REQUESTS: usize = 8;
 /// How long a pairing can stay open; see `Actor::tick`.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the devices have to exchange the nonces. Until then the user sees no code and cannot
+/// cancel, so a silent device must not hold the place of unknown devices for longer.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One pairing attempt with one peer.
 pub(super) struct Pairing {
@@ -30,6 +35,8 @@ pub(super) struct Pairing {
     pub(super) local_confirm: bool,
     pub(super) remote_confirm: bool,
     pub(super) started: Instant,
+    /// Asked for by a device that is neither trusted nor expected.
+    pub(super) unknown: bool,
 }
 
 impl Pairing {
@@ -44,7 +51,16 @@ impl Pairing {
             local_confirm: false,
             remote_confirm: false,
             started: Instant::now(),
+            unknown: false,
         }
+    }
+    pub(super) fn expired(&self) -> bool {
+        let limit = if self.code.is_some() {
+            TIMEOUT
+        } else {
+            EXCHANGE_TIMEOUT
+        };
+        self.started.elapsed() > limit
     }
     /// The code to show, once both nonces are known.
     pub(super) fn code(&self) -> Option<&str> {
@@ -141,23 +157,56 @@ impl Pairing {
     }
 }
 
-/// Counts pairings that devices this one does not trust asked for.
+/// What other devices may do to this one by asking to pair.
 #[derive(Default)]
-pub(super) struct RequestLimit(VecDeque<Instant>);
+pub(super) struct Requests {
+    admitted: VecDeque<Instant>,
+    /// When each message was last shown.
+    reported: HashMap<&'static str, Instant>,
+    /// Devices the user asked to pair with here. Each may ask back once whatever the limit, so
+    /// that pairing from both sides works while someone else uses the limit up. Only once: the
+    /// device the user picked may itself be someone in the middle.
+    expected: HashMap<String, Instant>,
+}
 
-impl RequestLimit {
+impl Requests {
+    pub(super) fn expect(&mut self, id: &str, now: Instant) {
+        self.expected
+            .retain(|_, at| now.duration_since(*at) < TIMEOUT);
+        self.expected.insert(id.into(), now);
+    }
+    pub(super) fn take_expected(&mut self, id: &str, now: Instant) -> bool {
+        self.expected
+            .remove(id)
+            .is_some_and(|at| now.duration_since(at) < TIMEOUT)
+    }
+    /// The user changed their mind, or the pairing is done.
+    pub(super) fn forget(&mut self, id: &str) {
+        self.expected.remove(id);
+    }
+    /// Whether to tell the user about a refusal: anyone can cause them, so not every time.
+    pub(super) fn report(&mut self, message: &'static str, now: Instant) -> bool {
+        let due = self
+            .reported
+            .get(message)
+            .is_none_or(|at| now.duration_since(*at) >= TIMEOUT);
+        if due {
+            self.reported.insert(message, now);
+        }
+        due
+    }
     pub(super) fn admit(&mut self, now: Instant) -> bool {
         while self
-            .0
+            .admitted
             .front()
             .is_some_and(|at| now.duration_since(*at) >= TIMEOUT)
         {
-            self.0.pop_front();
+            self.admitted.pop_front();
         }
-        if self.0.len() >= MAX_REQUESTS {
+        if self.admitted.len() >= MAX_REQUESTS {
             return false;
         }
-        self.0.push_back(now);
+        self.admitted.push_back(now);
         true
     }
 }
@@ -258,12 +307,34 @@ mod tests {
 
     #[test]
     fn requests_are_limited_within_the_time_a_pairing_stays_open() {
-        let mut limit = RequestLimit::default();
+        let mut limit = Requests::default();
         let start = Instant::now();
         for _ in 0..MAX_REQUESTS {
             assert!(limit.admit(start));
         }
         assert!(!limit.admit(start + TIMEOUT - Duration::from_millis(1)));
         assert!(limit.admit(start + TIMEOUT));
+    }
+
+    #[test]
+    fn an_expected_device_may_ask_once_and_refusals_are_reported_once() {
+        let mut requests = Requests::default();
+        let start = Instant::now();
+        requests.expect(LOW, start);
+        assert!(!requests.take_expected(HIGH, start));
+        assert!(requests.take_expected(LOW, start));
+        assert!(!requests.take_expected(LOW, start));
+        requests.expect(LOW, start);
+        assert!(!requests.take_expected(LOW, start + TIMEOUT));
+
+        requests.expect(LOW, start);
+        requests.forget(LOW);
+        assert!(!requests.take_expected(LOW, start));
+
+        assert!(requests.report("busy", start));
+        assert!(!requests.report("busy", start + TIMEOUT / 2));
+        // One message does not hide the other.
+        assert!(requests.report("old", start + TIMEOUT / 2));
+        assert!(requests.report("busy", start + TIMEOUT));
     }
 }
