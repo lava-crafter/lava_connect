@@ -952,7 +952,8 @@ impl Actor {
                 );
             }
             self.pair_requests.expect(id, Instant::now());
-            let pairing = Pairing::new(session.binding, &self.id, id);
+            let mut pairing = Pairing::new(session.binding, &self.id, id);
+            pairing.started_here = true;
             session.send(Body::PairRequest(pairing.request()))?;
             session.pairing = Some(pairing);
         }
@@ -976,7 +977,7 @@ impl Actor {
             "A device with an older Lava Connect asked to pair; update it and pair again"
         } else if unknown && (busy || !self.pair_requests.admit(now)) {
             "Refused a pairing request, because other devices are asking too; to pair, press Pair \
-             on both devices"
+             or enter the other device's address on both devices"
         } else {
             let mut pairing = Pairing::new(session.binding, &self.id, id);
             pairing.unknown = unknown;
@@ -992,6 +993,21 @@ impl Actor {
             self.error(refusal.into());
         }
         Ok(false)
+    }
+    /// Tells the user when a session ends whose pairing they started and that never got a code.
+    /// The other device may have refused it, which it can only show on its own screen.
+    fn report_unanswered(&self, session: &Session) {
+        if session
+            .pairing
+            .as_ref()
+            .is_some_and(|p| p.started_here && p.code().is_none())
+        {
+            self.error(format!(
+                "Pairing with {} did not start; press Pair or enter the other device's address on \
+                 both devices",
+                session.info.name
+            ));
+        }
     }
     fn finish_pair(&mut self, id: &str) -> Result<()> {
         let session = self.sessions.get(id).context("not connected")?;
@@ -1570,8 +1586,8 @@ impl Actor {
                             session.swap();
                             session.standby = None;
                             self.path_changed(&id);
-                        } else {
-                            self.sessions.remove(&id);
+                        } else if let Some(session) = self.sessions.remove(&id) {
+                            self.report_unanswered(&session);
                         }
                     } else if session.standby.as_ref().is_some_and(|p| p.serial == serial) {
                         session.standby = None;
@@ -1702,21 +1718,24 @@ impl Actor {
                 }
             }
         }
-        self.sessions.retain(|id, s| {
-            let expired = match &s.pairing {
+        let expired: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|(id, s)| match &s.pairing {
                 Some(pairing) => pairing.expired(),
                 None => {
-                    (!self.trust.devices.contains_key(id) || !s.remote_ready)
+                    (!self.trust.devices.contains_key(*id) || !s.remote_ready)
                         && s.started.elapsed() > pairing::TIMEOUT
                 }
-            };
-            if expired {
-                s.close();
-                false
-            } else {
-                true
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(session) = self.sessions.remove(&id) {
+                session.close();
+                self.report_unanswered(&session);
             }
-        });
+        }
         for session in self.sessions.values() {
             let _ = session.send(Body::Ping(proto::Ping {}));
         }
@@ -2235,6 +2254,18 @@ mod tests {
             let endpoint = security::endpoint(&identity, 0).unwrap();
             Self { endpoint, identity }
         }
+        fn hello(&self, pairing_nonces: bool) -> proto::DeviceInfo {
+            proto::DeviceInfo {
+                id: self.identity.id(),
+                name: "Peer".into(),
+                platform: 1,
+                version: "0.1.0".into(),
+                capabilities: vec![1, 2],
+                protocol_version: proto::PROTOCOL_VERSION,
+                pairing_nonces,
+                ..Default::default()
+            }
+        }
         /// Says Hello and asks to pair; whether the victim goes along.
         async fn ask(&self, victim: &CoreHandle, pairing_nonces: bool) -> bool {
             let commitment = if self.identity.id() < victim.snapshot().device_id {
@@ -2256,17 +2287,7 @@ mod tests {
                 .await
                 .unwrap();
             let (mut send, mut recv) = connection.open_bi().await.unwrap();
-            let hello = proto::DeviceInfo {
-                id: self.identity.id(),
-                name: "Peer".into(),
-                platform: 1,
-                version: "0.1.0".into(),
-                capabilities: vec![1, 2],
-                protocol_version: proto::PROTOCOL_VERSION,
-                pairing_nonces,
-                ..Default::default()
-            };
-            for body in [Body::Hello(hello), body] {
+            for body in [Body::Hello(self.hello(pairing_nonces)), body] {
                 write_frame(&mut send, &proto::Envelope { body: Some(body) })
                     .await
                     .unwrap();
@@ -2346,6 +2367,77 @@ mod tests {
             assert!(started.elapsed() > Duration::from_secs(5));
             let third = Raw::new(&dir.path().join("third"));
             assert!(third.ask(&victim, true).await);
+        });
+    }
+    /// Waits for an error on a device where the user started a pairing.
+    async fn unanswered(asker: &CoreHandle) {
+        let started = Instant::now();
+        loop {
+            let errors = errors(asker);
+            if !errors.is_empty() {
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert!(errors[0].contains("did not start"), "{errors:?}");
+                assert!(asker.snapshot().devices.is_empty());
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    #[test]
+    fn a_refused_user_is_told_and_entering_the_address_on_both_devices_helps() {
+        let dir = crate::test_directory();
+        let refusing = victim(dir.path());
+        let asker = victim(&dir.path().join("asker"));
+        let enter = |on: &CoreHandle, of: &CoreHandle| {
+            on.command(Command::AddAddress {
+                address: format!("127.0.0.1:{}", of.listen_port()),
+            })
+            .unwrap();
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let holder = Raw::new(&dir.path().join("holder"));
+            assert!(holder.ask(&refusing, true).await);
+            enter(&asker, &refusing);
+            unanswered(&asker).await;
+            enter(&refusing, &asker);
+            let started = Instant::now();
+            let code = |core: &CoreHandle, peer: &CoreHandle| {
+                let id = peer.snapshot().device_id;
+                let devices = core.snapshot().devices;
+                let device = devices.into_iter().find(|d| d.id == id)?;
+                device.pairing_code
+            };
+            loop {
+                let codes = (code(&asker, &refusing), code(&refusing, &asker));
+                if codes.0.is_some() && codes.1.is_some() {
+                    assert_eq!(codes.0, codes.1);
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(5));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+    #[test]
+    fn the_user_is_told_when_the_other_device_stays_silent() {
+        let dir = crate::test_directory();
+        let asker = victim(dir.path());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let silent = Raw::new(&dir.path().join("silent"));
+            let address = silent.endpoint.local_addr().unwrap();
+            asker
+                .command(Command::AddAddress {
+                    address: format!("127.0.0.1:{}", address.port()),
+                })
+                .unwrap();
+            let connection = silent.endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, _recv) = connection.accept_bi().await.unwrap();
+            let hello = Body::Hello(silent.hello(true));
+            write_frame(&mut send, &proto::Envelope { body: Some(hello) })
+                .await
+                .unwrap();
+            unanswered(&asker).await;
         });
     }
     #[test]

@@ -37,6 +37,8 @@ pub(super) struct Pairing {
     pub(super) started: Instant,
     /// Asked for by a device that is neither trusted nor expected.
     pub(super) unknown: bool,
+    /// The user of this device asked for it.
+    pub(super) started_here: bool,
 }
 
 impl Pairing {
@@ -52,6 +54,7 @@ impl Pairing {
             remote_confirm: false,
             started: Instant::now(),
             unknown: false,
+            started_here: false,
         }
     }
     pub(super) fn expired(&self) -> bool {
